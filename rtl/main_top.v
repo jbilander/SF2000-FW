@@ -145,6 +145,12 @@ module main_top #(
     output wire        FLASH_A19,
     output wire        ROM_OE_n,
 
+    // Clockport, via U12. CP_CS is low-asserts (two inverter stages); CP_IORD
+    // and CP_IOWR are HIGH-asserts (one stage each). Named for the FPGA pin.
+    output wire        CP_CS,
+    output wire        CP_IORD,
+    output wire        CP_IOWR,
+
     output wire        SD_SS_n,
     output wire        SD_SCLK,
     output wire        SD_MOSI,
@@ -182,7 +188,8 @@ module main_top #(
 
     // ---- bus arbitration, reset and machine detection -----------------------
     wire bus_owned, e_ready, dma_active, dma_capable, arb_took, arb_running;
-    wire arb_sane, arb_relayed, arb_mtook, arb_cpu;
+    wire arb_sane, arb_relayed, arb_mtook;
+
 
     bus_arbiter #(
         .T_SETTLE (T_SETTLE),
@@ -205,7 +212,7 @@ module main_top #(
         .sane          (arb_sane),
         .relayed       (arb_relayed),
         .master_took   (arb_mtook),
-        .cpu_present   (arb_cpu),
+        .cpu_present   (),                  // no longer shown on the LED
         .reset_n_out   (RESET_n_OUT),
         .reset_n_oe    (RESET_n_OE),
         .hlt_n_out     (HLT_n_OUT),
@@ -284,10 +291,16 @@ module main_top #(
     wire  [3:0] acr_doe;
     wire  [7:0] acr_base;
 
+    // AC_OFF 1 builds a card that never configures but still passes CFGOUT on,
+    // so a Zorro DMA controller behind us enumerates normally and uses its own
+    // RAM. Bisection step: is it our fast RAM, or merely our presence?
+    localparam AC_OFF = 1'b0;
+
     autoconfig_zii #(
         .PRODUCT_ID (8'd10),                       // Spitfire 2000, RAM
         .MEMLIST    (1'b1),
-        .DIAGVALID  (1'b0)
+        .DIAGVALID  (1'b0),
+        .SHUTUP     (AC_OFF)
     ) u_acfg_ram (
         .clk        (clk),
         .reset      (~reset_q),                    // a real board clears on RESET
@@ -328,7 +341,8 @@ module main_top #(
         .PRODUCT_ID (8'd11),                       // Spitfire 2000, SD Card
         .MEMLIST    (1'b0),                        // I/O board, not free RAM
         .DIAGVALID  (1'b1),
-        .DIAG_VEC   (16'h0001)
+        .DIAG_VEC   (16'h0001),
+        .SHUTUP     (AC_OFF)
     ) u_acfg_sd (
         .clk        (clk),
         .reset      (~reset_q),
@@ -354,6 +368,24 @@ module main_top #(
     wire        ac_ack      = acr_ack      | acs_ack;
     wire [15:0] ac_data     = acr_sel ? acr_data : acs_data;
     wire  [3:0] ac_doe      = acr_doe      | acs_doe;
+
+    // ---- clockport ----------------------------------------------------------
+    wire cp_sel, cp_sel_addr, cp_ack;
+
+    clockport u_cp (
+        .clk      (clk),
+        .a        (A),
+        .cyc      (cyc),
+        .rw_n     (RW_n),
+        .uds_n    (UDS_n),
+        .lds_n    (LDS_n),
+        .sel      (cp_sel),
+        .sel_addr (cp_sel_addr),
+        .ack      (cp_ack),
+        .cp_cs    (CP_CS),
+        .cp_iord  (CP_IORD),
+        .cp_iowr  (CP_IOWR)
+    );
 
     // ---- SD card: shared window, ROM then registers --------------------------
     // The ROM and the registers occupy the same 64 KB and cannot be split by
@@ -405,7 +437,7 @@ module main_top #(
         .CPU_SPEED_SWITCH (1'b0),              // becomes the turbo flag in M5
         .DATA_OE          (sd_data_oe),
         .INT2_n           (sd_int2_n),
-        .SS_n             (),                  // LED in this build
+        .SS_n             (SD_SS_n),
         .SCLK             (SD_SCLK),
         .MOSI             (SD_MOSI),
         .DTACK_n          (sd_dtack_n),
@@ -423,7 +455,7 @@ module main_top #(
     // "BGACK is asserted", so this follows the master's own cycle directly
     // rather than any state of ours.
     wire dma_cyc = dma_active & ~AS_MB_n_IN;
-    wire ram_sel, ram_sel_addr, ram_ack;
+    wire ram_sel, ram_sel_addr, ram_ack, ram_ack_dma;
 
     // RAM_WAIT 1 adds a wait state. Zero is comfortable on paper -- 10 ns SRAM
     // against a 560 ns cycle -- but it is the cheapest experiment available if
@@ -444,6 +476,7 @@ module main_top #(
         .sel             (ram_sel),
         .sel_addr        (ram_sel_addr),
         .ack             (ram_ack),
+        .ack_dma         (ram_ack_dma),
         .bank1           (),
         .oe_bank0_n      (OE_BANK0_n),
         .oe_bank1_n      (OE_BANK1_n),
@@ -466,20 +499,29 @@ module main_top #(
     wire iack_addr = bus_owned & (FC == 3'b111);
     assign AS_MB_n_OUT = AS_CPU_n | iack_addr | m68_as_rel
                        | (bus_owned & ram_sel_addr) | (bus_owned & ac_sel_addr)
-                       | (bus_owned & sd_sel_addr);
-    assign AS_MB_n_OE  = bus_owned;
+                       | (bus_owned & sd_sel_addr)   | (bus_owned & cp_sel_addr);
+    // Released as soon as our own CPU grants the bus, NOT when we get around
+    // to observing BGACK. bgack_q is two clocks of synchroniser behind the
+    // pin, and a master can drive AS the moment it asserts BGACK -- so keying
+    // the enable off bus_owned alone left us driving AS_MB against it for
+    // ~280 ns at the start of every DMA burst. BG_68SEC000_n is used raw and
+    // falls before BGACK, which closes the window. The AS_CPU_n term keeps us
+    // driving if a cycle of ours is somehow still in flight.
+    assign AS_MB_n_OE  = bus_owned & (BG_68SEC000_n | cpu_as);
 
     // Gary answers a 6800 cycle with VPA and never with DTACK, so forwarding
     // is safe until we know which it is. Qualified with live AS so our own
     // acknowledge cannot leak into the following cycle.
-    wire loc_ack   = iack_ack | m68_ack | ram_ack | ac_ack | (sd_sel & ~sd_dtack_n);
-    wire fwd_dtack = bus_owned & ~iack & ~m68_busy & ~ram_sel & ~ac_sel & ~sd_sel;
+    wire loc_ack   = iack_ack | m68_ack | ram_ack | ac_ack | cp_ack
+                   | (sd_sel & ~sd_dtack_n);
+    wire fwd_dtack = bus_owned & ~iack & ~m68_busy & ~ram_sel & ~ac_sel & ~sd_sel
+                   & ~cp_sel;
     assign DTACK_CPU_n    = (fwd_dtack ? DTACK_MB_n_IN : 1'b1) & ~(loc_ack & cpu_as);
     // Gary DTACKs expansion space anyway to stop the machine hanging on
     // missing hardware, but we are the actual responder, so ack it ourselves.
     // Open drain, wire-ORed with Gary's open-collector output.
     assign DTACK_MB_n_OUT = 1'b0;
-    assign DTACK_MB_n_OE  = dma_cyc & ram_sel;
+    assign DTACK_MB_n_OE  = dma_cyc & ram_ack_dma;
 
     // On a RAM read the SRAM drives the bus directly through the FETs; the
     // FPGA drives data only for the autovector and autoconfig nibbles.
@@ -510,82 +552,14 @@ module main_top #(
                  : m68_drive_d & drive ? lanes
                  :                       16'h0000;
 
-    // ---- DIAGNOSTIC LED (temporary) -----------------------------------------
-    // The B2000 + HC8+ hang happens before any code runs, so there is no Guru,
-    // no screen and no serial to read. This blinks the SD LED to say how far
-    // we got. Count the blinks, then a gap, then it repeats:
-    //
-    //   1  we took the bus
-    //   2  reset released, our CPU is running
-    //   3  the RAM board configured
-    //   4  the SD board configured -- CFGOUT asserted, chain handed onward
-    //   5  /BR and /BGACK seen idle high, so the arbitration relay is live
-    //   6  an external /BR or /BGACK was relayed to our CPU
-    //   7  a master actually took the bus (/BGACK asserted)
-    //
-    // Once a master has read or written our fast RAM the LED stops counting
-    // and simply lights whenever that is happening -- solid through a disk
-    // transfer means DMA into our RAM, confirmed at the pins.
-    //
-    // A LONG blink at the end of the sequence means BOSS was asserted, i.e.
-    // we detected a B2000 and took the bus that way. No long blink means an
-    // A500 or Braunschweig, where we take it by holding /BR instead.
-    //
-    // Four means we finished our part and the fault is downstream. Stopping at
-    // four when a DMA card is fitted means /BR or /BGACK is not idling high --
-    // so we never relay, and that card waits for a grant that never comes.
-    //
-    // Drives the SD LED, so nothing has to be wired or reconfigured to read
-    // it. The SD CARD DOES NOT WORK IN THIS BUILD -- SD_SS_n is the LED line.
-    // The driver still loads and simply finds no card, which is a path the
-    // machine already handles.
-    //
-    // DELETE THIS BLOCK and restore SD_SS_n to u_sdcard when done.
-    // Ground truth for "is the GVP really DMAing into OUR fast RAM?". This is
-    // a master holding the bus via BGACK and addressing our SRAM -- it cannot
-    // be the CPU bouncing through chip RAM, because then we are not in a DMA
-    // cycle at all. Once seen, the LED stops reporting stages and follows DMA
-    // activity instead, stretched to ~150 ms so the eye can see it.
-    reg [19:0] dma_str  = 20'd0;
-    reg        dma_ever = 1'b0;
-    always @(posedge clk)
-        if (dma_cyc & ram_sel) begin dma_str <= {20{1'b1}}; dma_ever <= 1'b1; end
-        else if (|dma_str)          dma_str <= dma_str - 20'd1;
-
-    reg [26:0] dled = 27'd0;
-    reg  [2:0] dstage = 3'd0;
-    always @(posedge clk) begin
-        dled <= dled + 27'd1;
-        if      (arb_mtook)      dstage <= 3'd7;
-        else if (arb_relayed)    dstage <= 3'd6;
-        else if (arb_sane &&
-                 acs_configured) dstage <= 3'd5;
-        else if (acs_configured) dstage <= 3'd4;
-        else if (acr_configured) dstage <= 3'd3;
-        else if (arb_running)    dstage <= 3'd2;
-        else if (arb_took)       dstage <= 3'd1;
-    end
-    // Short blinks count the stage; one long blink after them if BOSS was
-    // asserted, taking three slots so it cannot be miscounted.
-    //
-    // Deliberately slow, because the point is for a person to count them by
-    // eye: each slot is ~1.2 s at 7 MHz, so a blink is 0.6 s on and 0.6 s off
-    // and the whole cycle is about 19 s. Widen dled if it needs to be slower
-    // still -- bit 22 sets the blink rate and bits 26:23 the slot.
-    wire dled_short = (dled[26:23] < {1'b0, dstage}) & dled[22];
-    wire dled_long  = arb_cpu & (dled[26:23] >= {1'b0, dstage} + 4'd2)
-                              & (dled[26:23] <  {1'b0, dstage} + 4'd5);
-    wire dled_on    = dma_ever ? (|dma_str) : (dled_short | dled_long);
-    assign SD_SS_n = ~dled_on;                   // LED lights when SS is low
-
     // ---- parked -------------------------------------------------------------
     assign FLASH_OE_n      = 1'b1;
     assign FLASH_WE_n      = 1'b1;   // also the FPGA TEST_N pin -- keep high
     assign FLASH_A19       = 1'b0;
 
-    wire _unused = &{1'b0, OSC_CLK, BERR_n, IPL_n, INT2_n_IN, INT6_n,
+    wire _unused = &{1'b0, OSC_CLK, IPL_n, INT2_n_IN, INT6_n,
                      BG_68SEC000_n, JP1, JP3, pll_inst1_CLKOUT0,
-                     AS_MB_n_IN, BR_n_IN, VMA_n_IN, HLT_n_IN, 1'b0};
+                     AS_MB_n_IN, BR_n_IN, VMA_n_IN, 1'b0};
 
 endmodule
 

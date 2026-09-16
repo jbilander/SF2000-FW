@@ -42,8 +42,10 @@ module autoconfig_zii #(
     parameter [31:0] SERIAL     = 32'd0,
     parameter        MEMLIST    = 1'b1,          // ERTF_MEMLIST: add to free list
     parameter        DIAGVALID  = 1'b0,          // ERTF_DIAGVALID: has a boot ROM
-    parameter [15:0] DIAG_VEC   = 16'h0000       // er_InitDiagVec: offset from the
+    parameter [15:0] DIAG_VEC   = 16'h0000,      // er_InitDiagVec: offset from the
+    parameter        SHUTUP     = 1'b0          // 1 = never configure, but still
 )(                                               //   board base to the DiagArea
+                                                 //   pass CFGOUT on at once
     input  wire        clk,
     input  wire        reset,          // RESET asserted: clear configuration
     input  wire        cfgin_n,
@@ -157,7 +159,11 @@ module autoconfig_zii #(
         if (reset) begin
             configured <= 1'b0;
             base       <= 8'h00;
-            ac_done    <= 1'b0;
+            // SHUTUP marks us done without configuring, exactly as a $4C write
+            // would, so the chain moves straight on to the next board. For
+            // bisecting: the card is present, on the bus, arbitrating and
+            // asserting BOSS, but owns no address space at all.
+            ac_done    <= SHUTUP;
             wr_seen    <= 1'b0;
             lo_seen    <= 1'b0;
         end else if (!cyc) begin

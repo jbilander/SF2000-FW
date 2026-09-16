@@ -67,7 +67,8 @@ module fastram #(
 
     output wire       sel,               // this cycle is ours
     output wire       sel_addr,          // same, decoded from the address only
-    output wire       ack,               // DTACK for it
+    output wire       ack,               // DTACK for our own CPU
+    output wire       ack_dma,           // DTACK for a foreign master
     output wire       bank1,
 
     output wire       oe_bank0_n,
@@ -104,10 +105,16 @@ module fastram #(
     wire rd  = act &  rw_n;
     wire wr  = act & ~rw_n;
 
-    // Zero wait states is comfortable: 10 ns SRAM against a 560 ns cycle, and
-    // the CPU latches read data about three clocks after AS falls. RAM_WAIT 1
-    // is there if a machine ever proves marginal.
+    // Zero wait states is comfortable for our own CPU: 10 ns SRAM against a
+    // 560 ns cycle, and it latches read data about three clocks after AS
+    // falls, long after OE. RAM_WAIT 1 is there if a machine proves marginal.
     assign ack = (RAM_WAIT == 0) ? sel : (sel & ack_r);
+
+    // A foreign master gets a later one. We do not know its timing, so it must
+    // not be told the cycle is complete before the SRAM output is even
+    // enabled -- and OE comes from act, a clock after sel. Acking from sel
+    // would put DTACK a whole clock ahead of valid data.
+    assign ack_dma = (RAM_WAIT == 0) ? act : (act & ack_r);
 
     // WE additionally needs the strobes, which a 68000 asserts at S4 on a
     // write, so the data is already valid by then.

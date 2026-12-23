@@ -105,10 +105,24 @@ module fastram #(
     wire rd  = act &  rw_n;
     wire wr  = act & ~rw_n;
 
-    // Zero wait states is comfortable for our own CPU: 10 ns SRAM against a
-    // 560 ns cycle, and it latches read data about three clocks after AS
-    // falls, long after OE. RAM_WAIT 1 is there if a machine proves marginal.
-    assign ack = (RAM_WAIT == 0) ? sel : (sel & ack_r);
+    // RAM_WAIT is the number of clocks DTACK is held back after sel.
+    //
+    // NOTE: 1 DOES NOT ADD A WAIT STATE. The 68000 samples DTACK at the end
+    // of S4, about 1.5 clocks after AS falls, so a one-clock delay still
+    // lands before that edge and the cycle is unchanged. It takes 2 to push
+    // DTACK past the sampling point and get a real wait state. That was
+    // found the hard way: a RAM_WAIT 1 build left SysInfo's MIPS and
+    // Dhrystone figures exactly where they were.
+    //
+    // A genuine wait state is easy to confirm on hardware, because code runs
+    // from fast RAM: every instruction fetch slows down and SysInfo drops
+    // visibly. If it does not drop, no wait state is being inserted.
+    reg [2:0] wait_cnt = 3'd0;
+    always @(posedge clk)
+        if (!sel)                  wait_cnt <= 3'd0;
+        else if (wait_cnt != 3'd7) wait_cnt <= wait_cnt + 3'd1;
+
+    assign ack = (RAM_WAIT == 0) ? sel : (sel & (wait_cnt >= RAM_WAIT));
 
     // A foreign master gets a later one. We do not know its timing, so it must
     // not be told the cycle is complete before the SRAM output is even

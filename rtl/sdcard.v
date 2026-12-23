@@ -24,7 +24,7 @@ module sdcard(
     output wire SS_n,
     output wire SCLK,
     output wire MOSI,
-    output reg DTACK_n = 1'b1,
+    output wire DTACK_n,
     output reg [15:0] DATA_OUT
 );
 
@@ -43,31 +43,87 @@ wire rd_access = ACCESS && !DS_n && RW_n;
 
 assign DATA_OE = rd_access;
 
-reg [2:0] delay_counter;
-wire [2:0] delay_cnt = CPU_SPEED_SWITCH ? 3'd3 : 3'd0;
+// ---------------------------------------------------------------------------
+// CPU BUS HANDSHAKE  (fix from LIV2, ported to this port naming)
+//
+// The CPU's accesses used to be turned into strobes by an edge detector on
+// rd_access/wr_access in the 100 MHz domain. Those are combinational from pins
+// that reach the FPGA by different routes, and a bounce within one bus cycle
+// was seen as a second 0->1 edge: a second strobe. On a read that popped the
+// RX CPU buffer twice and latched DATA_OUT twice, handing the CPU a stale byte
+// from the FIFO RAM (rx_fifo_q is ram[rd_ptr] even when the FIFO is empty); on
+// a write it loaded the TX buffer twice.
+//
+// Instead, bus cycles are taken in the CPU clock domain. The 68000's bus is
+// synchronous to CLKCPU: AS and DS change a fixed delay after a clock edge, so
+// sampling them on the next edge sees them settled. cyc_taken only clears when
+// AS is sampled negated, which the 68000 guarantees between cycles and never
+// does within one, so each bus cycle makes exactly one request.
+//
+// The request crosses to the 100 MHz domain as a toggle, which is exactly one
+// edge however it is sampled, with the address, byte strobes and write data
+// registered on the same CPU edge and held until the next request.
+// ---------------------------------------------------------------------------
 
-always @(posedge CLKCPU or posedge AS_CPU_n) begin
+reg        cyc_taken = 1'b0;
+reg        rd_req_t  = 1'b0;          // toggles once per register read
+reg        wr_req_t  = 1'b0;          // toggles once per register write
+reg  [4:1] req_addr  = 4'd0;
+reg        req_uds_n = 1'b1;
+reg        req_lds_n = 1'b1;
+reg [15:0] req_data  = 16'd0;
 
+wire take_req = !cyc_taken && ACCESS && !DS_n;
+
+always @(posedge CLKCPU) begin
     if (AS_CPU_n) begin
-        DTACK_n <= 1'b1;
-        delay_counter <= 'd0;
-    end else begin
-
-        if (ACCESS) begin
-            if (delay_counter == delay_cnt) begin
-                DTACK_n <= !ACCESS;
-                delay_counter <= 'd0;
-            end else begin
-                DTACK_n <= 1'b1;
-                delay_counter <= delay_counter + 1'b1;
-            end
-        end else begin
-            DTACK_n <= 1'b1;
-            delay_counter <= 'd0;
-        end
-
+        cyc_taken <= 1'b0;
+    end else if (take_req) begin
+        cyc_taken <= 1'b1;
+        req_addr  <= ADDR[4:1];
+        req_uds_n <= UDS_n;
+        req_lds_n <= LDS_n;
+        req_data  <= D_IN;
+        if (!RW_n)
+            wr_req_t <= ~wr_req_t;
+        else
+            rd_req_t <= ~rd_req_t;
     end
 end
+
+// DTACK is asserted on a CPU clock edge and released combinationally when the
+// access ends, so it can never reach into the next bus cycle.
+//
+// NOTE THE POLARITY: in this design CPU_SPEED_SWITCH 1 means TURBO, which is
+// the opposite of LIV2's tree. main_top ties it to 0 for now.
+//
+//   7 MHz (0): no wait states, writes acknowledged early.
+//   Turbo (1): two read wait states, writes acknowledged after capture.
+wire [1:0] read_wait         = CPU_SPEED_SWITCH ? 2'd2 : 2'd0;
+wire       write_early_dtack = !CPU_SPEED_SWITCH;
+
+reg       dtack_q_n = 1'b1;
+reg [1:0] rd_wait   = 2'd0;
+
+always @(posedge CLKCPU) begin
+    if (AS_CPU_n) begin
+        dtack_q_n <= 1'b1;
+        rd_wait   <= 2'd0;
+    end else if (ACCESS && !RW_n) begin
+        if (write_early_dtack || cyc_taken)
+            dtack_q_n <= 1'b0;
+    end else if (take_req) begin
+        dtack_q_n <= (read_wait != 2'd0);
+        rd_wait   <= 2'd1;
+    end else if (cyc_taken && dtack_q_n) begin
+        if (rd_wait == read_wait)
+            dtack_q_n <= 1'b0;
+        else
+            rd_wait <= rd_wait + 2'd1;
+    end
+end
+
+assign DTACK_n = dtack_q_n || !ACCESS;
 
 reg [2:0] reset_sync;
 reg reset_filtered;
@@ -79,16 +135,17 @@ always @(posedge C100M) begin
         reset_filtered <= reset_sync[2];
 end
 
-reg [2:0] wr_sync;
-reg [2:0] rd_sync;
+// One strobe per request: each toggle of rd_req_t / wr_req_t.
+reg [2:0] wr_t_sync = 3'd0;
+reg [2:0] rd_t_sync = 3'd0;
 
 always @(posedge C100M) begin
-    wr_sync <= {wr_sync[1:0], wr_access};
-    rd_sync <= {rd_sync[1:0], rd_access};
+    wr_t_sync <= {wr_t_sync[1:0], wr_req_t};
+    rd_t_sync <= {rd_t_sync[1:0], rd_req_t};
 end
 
-wire wr_strobe = wr_sync[2:1] == 2'b01;
-wire rd_strobe = rd_sync[2:1] == 2'b01;
+wire wr_strobe = wr_t_sync[2] ^ wr_t_sync[1];
+wire rd_strobe = rd_t_sync[2] ^ rd_t_sync[1];
 
 // Card Detect (CD) handling
 reg [2:0] cd_sync;
@@ -110,7 +167,7 @@ always @(posedge C100M) begin
         cd_debounce_counter <= cd_debounce_counter - 20'd1;
     end
 
-    if (wr_strobe && ADDR[4:1] == ADDR_INTREQ && D_IN[0]) begin
+    if (wr_strobe && req_addr == ADDR_INTREQ && req_data[0]) begin
         cd_changed <= 1'b0;
     end
 end
@@ -129,8 +186,8 @@ always @(posedge C100M) begin
     if (reset_filtered) begin
         int_ena <= 16'd0;
     end else begin
-        if (wr_strobe && ADDR[4:1] == ADDR_INTENA) begin
-            int_ena = D_IN;
+        if (wr_strobe && req_addr == ADDR_INTENA) begin
+            int_ena = req_data;
         end
     end
 end
@@ -143,8 +200,8 @@ always @(posedge C100M) begin
     if (reset_filtered) begin
         slave_select <= 1'b0;
     end else begin
-        if (wr_strobe && ADDR[4:1] == ADDR_SLAVE_SEL) begin
-            slave_select = D_IN[0];
+        if (wr_strobe && req_addr == ADDR_SLAVE_SEL) begin
+            slave_select = req_data[0];
         end
     end
 end
@@ -201,10 +258,10 @@ wire shifter_rx_rd_req;
 wire shifter_busy;
 
 // Connect cpu -> tx_cb -> tx_fifo -> shifter_tx
-assign tx_cb_data = D_IN;
+assign tx_cb_data = req_data;
 
-assign tx_cb_wr_byte = wr_strobe && ADDR[4] && !UDS_n && LDS_n;
-assign tx_cb_wr_word = wr_strobe && ADDR[4] && !UDS_n && !LDS_n;
+assign tx_cb_wr_byte = wr_strobe && req_addr[4] && !req_uds_n && req_lds_n;
+assign tx_cb_wr_word = wr_strobe && req_addr[4] && !req_uds_n && !req_lds_n;
 
 assign tx_fifo_data = tx_cb_q;
 assign tx_fifo_wr_req = !tx_fifo_full && !tx_cb_empty;
@@ -223,8 +280,8 @@ assign rx_cb_data = rx_fifo_q;
 assign rx_fifo_rd_req = !rx_cb_full && !rx_fifo_empty;
 assign rx_cb_fifo_has_data = !rx_fifo_empty;
 
-assign rx_cb_rd_byte = rd_strobe && ADDR[4] && !UDS_n && LDS_n;
-assign rx_cb_rd_word = rd_strobe && ADDR[4] && !UDS_n && !LDS_n;
+assign rx_cb_rd_byte = rd_strobe && req_addr[4] && !req_uds_n && req_lds_n;
+assign rx_cb_rd_word = rd_strobe && req_addr[4] && !req_uds_n && !req_lds_n;
 
 tx_cpu_buf tx_cb(
     .clk(C100M),
@@ -307,13 +364,13 @@ always @(posedge C100M) begin
     end else begin
         set_rx_length <= 1'b0;
 
-        if (wr_strobe && ADDR[4:1] == ADDR_CLKDIV) begin
-            clk_div <= D_IN[7:0];
+        if (wr_strobe && req_addr == ADDR_CLKDIV) begin
+            clk_div <= req_data[7:0];
         end
 
-        if (wr_strobe && ADDR[4:1] == ADDR_SHIFT_CTRL) begin
-            mode <= D_IN[15:14];
-            new_rx_length <= D_IN[12:0];
+        if (wr_strobe && req_addr == ADDR_SHIFT_CTRL) begin
+            mode <= req_data[15:14];
+            new_rx_length <= req_data[12:0];
             set_rx_length <= 1'b1;
         end
     end
@@ -336,7 +393,7 @@ wire [15:0] status = {9'd0, shifter_busy, tx_atleast_half_empty, rx_atleast_half
 // Latch data for CPU reads
 always @(posedge C100M) begin
     if (rd_strobe) begin
-        case (ADDR[4:1])
+        case (req_addr)
             ADDR_CLKDIV: DATA_OUT <= {8'd0, clk_div};
             ADDR_SLAVE_SEL: DATA_OUT <= {15'd0, slave_select};
             ADDR_CARD_DET: DATA_OUT <= {15'd0, cd_stable};

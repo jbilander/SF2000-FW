@@ -50,7 +50,8 @@ module sf2000_clk #(
 ) (
     input  wire       C7M,          // 7 MHz from U17, ball K12
 
-    output wire       clk_sys,      // 85 MHz, SDRAM and internal logic
+    output wire       clk_sys,      // 85 MHz, internal logic
+    output wire       clk_sdram_ps,    // 85 MHz at +202.5 deg, out to U11 on P4
     output wire       clk_cpu,      // 42 MHz, out to the 68SEC000 on K18
     output wire       pll_locked,   // the PLL's own lock flag
 
@@ -61,36 +62,37 @@ module sf2000_clk #(
 );
 
     // -----------------------------------------------------------------------
-    // PLL -- generate with the ALTPLL wizard, exactly as follows
+    // PLL. rtl/pll85.v is hand-maintained -- it is NOT the wizard's output any
+    // more, and re-running the wizard over it drops c2 and the phase shift on
+    // c0 without breaking the build. Read the header of that file before
+    // touching anything here; it carries the derivation and the wizard settings
+    // needed to recreate it.
     //
-    //   IP Catalog -> Library -> Basic Functions -> Clocks; PLLs and Resets
-    //                 -> PLL -> ALTPLL
+    // Three outputs, and which counter carries which clock is forced by the
+    // silicon rather than chosen:
     //
-    //   Output file name ............. pll85          (must match, see below)
-    //   Device family ................ MAX 10
-    //   inclk0 frequency ............. 7.09379 MHz
-    //   PLL type ..................... select automatically
-    //   Operation mode ............... normal
-    //   'areset' input ............... keep (driven to 0 below)
-    //   'locked' output .............. keep
+    //   c0  85 MHz  +202.5 deg   -> CLK_SDRAM (P4)
+    //   c1  42 MHz     0 deg     -> CLKCPU (K18)
+    //   c2  85 MHz     0 deg     -> everything inside the FPGA
     //
-    //   clk c0 ....... multiplication factor 12, division factor 1, 50 %, 0 deg
-    //   clk c1 ....... multiplication factor  6, division factor 1, 50 %, 0 deg
+    // c0 has to be the SDRAM clock because only C0 can reach the dedicated
+    // external clock output; P4 is PLL1_CLKOUTp and anything else would get
+    // there through the global network and general routing. The 202.5 deg
+    // replaces what used to be a plain `~clk_sys` inversion in main_top and is
+    // what makes SDRAM writes meet tIS without costing reads their setup.
     //
-    // Enter FACTORS, not target frequencies. A ratio stays exact and keeps
-    // tracking the input, so the same bitstream lands on 85.13/42.56 MHz under
-    // PAL and 85.91/42.95 MHz under NTSC with nothing to switch. A target
-    // frequency would pin it to whichever standard was typed in.
+    // c2 is the old c0: same factors, zero phase. clk_sys and clk_cpu are
+    // therefore still edge-aligned, and nothing in the grid logic below or in
+    // the eventual bus interface sees any change.
     //
-    // The wizard works out M=96, N=1, C0=8, C1=16 for a VCO around 681 MHz,
-    // comfortably inside range. Add pll85.qip to the project; it pulls in
-    // pll85.v. The port names below are the wizard's defaults.
+    // M=96, N=1, C=8/16/8 gives a VCO of 687.273 MHz at NTSC, inside range.
     // -----------------------------------------------------------------------
     pll85 u_pll (
         .areset (1'b0),
         .inclk0 (C7M),
-        .c0     (clk_sys),      // 85.1255 MHz PAL
-        .c1     (clk_cpu),      // 42.5627 MHz PAL
+        .c0     (clk_sdram_ps),    // 85.1255 MHz PAL / 85.9091 NTSC, shifted
+        .c1     (clk_cpu),      // 42.5627 MHz PAL / 42.9545 NTSC
+        .c2     (clk_sys),      // 85.1255 MHz PAL / 85.9091 NTSC
         .locked (pll_locked)
     );
 

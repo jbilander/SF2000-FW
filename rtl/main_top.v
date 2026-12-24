@@ -1,16 +1,46 @@
 // ---------------------------------------------------------------------------
-// main_top.v -- SF2000 Rev. 3A, MAX 10 port, MILESTONE 1: clock bring-up
+// main_top.v -- SF2000 Rev. 3A, MAX 10 port, MILESTONE 2: clocks + SDRAM
 //
-// This is not the accelerator. It is the smallest design worth putting on a
-// board, and it does two things:
+// Milestone 1 brought up the clock chain and held the card inert. This adds the
+// SDRAM controller and a self test, and is still not the accelerator: the Amiga
+// bus stays isolated, the CPU still has no DTACK, and nothing here touches the
+// backplane.
 //
-//   1. Brings up the clock chain -- PLL lock, the 12x multiply, the 7 MHz grid
-//      -- and reports how far it got on the SD LED.
+// WHAT THIS BUILD IS FOR
 //
-//   2. Holds every bus buffer OFF, so the card is electrically inert in a
-//      live machine.
+// Three numbers that cannot be got any other way, all of which have to be right
+// before a PCB is ordered:
 //
-// SAFE-IDLE PRINCIPLE
+//   1. Resource cost of sdram_ctrl, to settle 10M02 (2K LE) against 10M04.
+//      Subtract sdram_bist, which is scaffolding -- read the Fitter's
+//      hierarchy report, not just the total.
+//   2. Whether the 85 MHz internal paths close with the SDRAM in the design,
+//      at the real ball placement rather than wherever the Fitter likes.
+//   3. Whether 39 more pins can actually be placed as sf2000_rev3a_pins.tcl
+//      assigns them. Milestone 1 proved 10 pins. This proves 49.
+//
+// SDRAM CLOCK
+//
+// CLK_SDRAM (P4) is driven straight from the PLL's c0, which carries a +202.5
+// degree phase shift. The memory sees its rising edge 6.55 ns after the
+// controller launches, where a plain `~clk_sys` inversion gave 5.82 ns.
+//
+// That number is a timing-closure result, not a preference, and the derivation
+// lives in the header of rtl/pll85.v. The short version: writes need 6.32 ns or
+// more to meet tIS at the memory, reads need 6.84 ns or less to still make
+// setup at the capture flop, and the inversion sat half a nanosecond outside
+// that window on the write side. Measured at Slow 1200 mV 85 C with the
+// inversion in place: writes -0.500, reads +1.017.
+//
+// P4 is PLL1_CLKOUTp, the dedicated external PLL output, and WE_SDRAM sits on
+// its complement N4. Those are NOT mutually exclusive, which an earlier version
+// of this comment had wrong: the Fitter promotes CLK_SDRAM to CLKCTRL_PLL1E0
+// and still places WE_SDRAM on N4 as an ordinary I/O, in every build since the
+// controller landed. Keeping this clock on c0 is what preserves the promotion,
+// because only C0 can reach that output without going through the global clock
+// network -- again, see pll85.v.
+//
+// SAFE-IDLE PRINCIPLE (unchanged from milestone 1)
 //
 // Each control line below is driven to the same state its external resistor
 // already asserts:
@@ -23,43 +53,34 @@
 //   CP_D_DIR    R29 pulls down  -> drive low   -> B->A, FPGA off the header
 //   CP_RESET    R28 pulls down  -> drive low   -> clockport device held reset
 //
-// Agreeing with the resistors is the point. There is then no transition at the
-// instant CONF_DONE rises: each pin takes over a level the net was already at,
-// so configuration is invisible to everything downstream.
+// There is then no transition at the instant CONF_DONE rises: each pin takes
+// over a level the net was already at, so configuration is invisible downstream.
 //
-// WHAT IS DELIBERATELY NOT DECLARED HERE
+// RESERVED PINS -- STILL THE DANGEROUS ONE
 //
-// Every other ball. Four FPGA pins sit directly on live Amiga bus lines through
-// CBT channels whose /OE is strapped to GND and can never be turned off --
-// T8 (/BR), V12 (/BGACK), U12 (/BG), T6 (/DTACK) -- and another dozen reach the
-// backplane the same way through U4 bank 1, including V8 (/CFGOUT), V10 (/INT2)
-// and V11 (/BOSS). Leaving them undeclared is safe ONLY because the project
-// sets
+// Four FPGA balls sit directly on live Amiga bus lines through CBT channels
+// whose /OE is strapped to GND and can never be turned off -- T8 (/BR),
+// V12 (/BGACK), U12 (/BG), T6 (/DTACK) -- and a dozen more reach the backplane
+// through U4 bank 1, including V8 (/CFGOUT), V10 (/INT2) and V11 (/BOSS).
+// Leaving them undeclared is safe ONLY because the project sets
 //
 //     set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"
 //
-// Quartus's default for reserved pins is "As output driving ground". With the
-// default, this bitstream would pull /BR, /BGACK, /DTACK, /CFGOUT and /INT2 to
-// ground against whatever the motherboard is driving, from the moment it
-// configures. Confirm that assignment is in SF2000.qsf before a programmed
-// board goes into a machine for the first time.
-//
-// Expect roughly 150 "ignored assignment" warnings from the pin file for the
-// balls this milestone does not use. That is correct and will shrink as the
-// real top level grows back.
+// Quartus's default is "As output driving ground", which would pull /BR,
+// /BGACK, /DTACK, /CFGOUT and /INT2 low against the motherboard from the moment
+// this configures. Confirm that assignment is in main_top.qsf before a
+// programmed board goes into a machine.
 //
 // EXPECTED BEHAVIOUR ON THE SD LED (J9)
 //
-//   dark           PLL has not locked. No 7 MHz reaching K12, or U17 is not
-//                  producing it -- check CCK and CCKQ at U4 first.
-//   fast flutter   PLL locked, grid not aligned. The 85 MHz is running but the
-//                  C7M edge is not landing where the counter expects it.
-//   slow blink     everything locked. The clock chain is good.
-//
-// The CPU is clocked from the PLL but will stall on its first bus cycle,
-// because DTACK_CPU_n is not driven here and so is never asserted. That is
-// intended: the 68SEC000 is a static design and waiting forever in S4 costs
-// nothing. It cannot reach the Amiga bus either, because every buffer is off.
+//   dark             PLL has not locked. Check CCK and CCKQ at U4, then U17.
+//   fast flutter     PLL locked, 7 MHz grid not aligned.
+//   medium blink     grid locked, SDRAM still running its power-up sequence.
+//   slow blink       self test running.
+//   SOLID LIT        self test passed. Every word in the sweep read back.
+//   irregular stutter  self test FAILED. fail_addr/fail_got/fail_want hold the
+//                      first mismatch; bring them out on spare pins or read
+//                      them with the In-System Sources and Probes tap.
 // ---------------------------------------------------------------------------
 
 `default_nettype none
@@ -84,6 +105,50 @@ module main_top (
     output wire CP_D_DIR,     // C11  U14 DIR
     output wire CP_RESET,     // D10  through U18 to J12 pin 40
 
+    // SDRAM U11 (AS4C16M16SA-6) --------------------------------------------
+    // Individually declared, not a vector, because the pin file assigns by
+    // KiCad net name: "-to DQ0", not "-to DQ[0]". A vector port would leave
+    // all 39 of these unassigned and the Fitter would scatter them.
+    output wire A0_SDRAM,     // N7
+    output wire A1_SDRAM,     // M7
+    output wire A2_SDRAM,     // L7
+    output wire A3_SDRAM,     // N8
+    output wire A4_SDRAM,     // P3
+    output wire A5_SDRAM,     // P2
+    output wire A6_SDRAM,     // T4
+    output wire A7_SDRAM,     // P5
+    output wire A8_SDRAM,     // R5
+    output wire A9_SDRAM,     // T3
+    output wire A10_SDRAM,    // K8   also CLK1n -- output here, not a clock in
+    output wire A11_SDRAM,    // R3
+    output wire A12_SDRAM,    // R4   no-connect on the 128 Mbit part
+    output wire BA0_SDRAM,    // M2
+    output wire BA1_SDRAM,    // L3
+    output wire CS_SDRAM,     // M4
+    output wire RAS_SDRAM,    // M1
+    output wire CAS_SDRAM,    // N3
+    output wire WE_SDRAM,     // N4   PLL_L_CLKOUTn -- see the note above
+    output wire CKE_SDRAM,    // T5
+    output wire CLK_SDRAM,    // P4   PLL_L_CLKOUTp
+    output wire LDQM_SDRAM,   // N1
+    output wire UDQM_SDRAM,   // P1
+    inout  wire DQ0,          // V3
+    inout  wire DQ1,          // U5
+    inout  wire DQ2,          // V4
+    inout  wire DQ3,          // U6
+    inout  wire DQ4,          // V5
+    inout  wire DQ5,          // U7
+    inout  wire DQ6,          // V6
+    inout  wire DQ7,          // V7
+    inout  wire DQ8,          // R1
+    inout  wire DQ9,          // R2
+    inout  wire DQ10,         // T1
+    inout  wire DQ11,         // T2
+    inout  wire DQ12,         // U1
+    inout  wire DQ13,         // U2
+    inout  wire DQ14,         // V2
+    inout  wire DQ15,         // U3
+
     // The only thing a human can see ---------------------------------------
     output wire SD_CS         // A4   through U12 to the LED on J9
 );
@@ -91,8 +156,9 @@ module main_top (
     // -----------------------------------------------------------------------
     // Clocks
     // -----------------------------------------------------------------------
-    wire       clk_sys;       // 85.1255 MHz PAL
-    wire       clk_cpu;       // 42.5627 MHz PAL
+    wire       clk_sys;       // 85.1255 MHz PAL / 85.9091 MHz NTSC
+    wire       clk_sdram_ps;     // the same, shifted +202.5 deg, for U11
+    wire       clk_cpu;       // half of it, out to the 68SEC000
     wire       pll_locked;
     wire       grid_locked;
     wire [3:0] phase;
@@ -107,6 +173,7 @@ module main_top (
     ) u_clk (
         .C7M         (C7M_3V3),
         .clk_sys     (clk_sys),
+        .clk_sdram_ps(clk_sdram_ps),
         .clk_cpu     (clk_cpu),
         .pll_locked  (pll_locked),
         .phase       (phase),
@@ -115,12 +182,107 @@ module main_top (
         .c7m_rise    (c7m_rise)
     );
 
-    // Straight out to the CPU. The PLL output sweeps while it acquires, so the
-    // 68SEC000 sees an out-of-spec clock for a few hundred microseconds at
-    // power-on. It is a static part with no DRAM behind it and every buffer is
-    // off, so there is nothing for that to disturb. When the real design starts
-    // running cycles, hold the CPU in reset until grid_locked instead.
     assign CLKCPU = clk_cpu;
+
+    // -----------------------------------------------------------------------
+    // Reset
+    //
+    // Held until the PLL locks, because sdram_ctrl's power-up sequence counts
+    // clocks: T_INIT_US is converted to cycles using CLK_HZ, so running it
+    // while the PLL is still sweeping would time the 100 us wait and the init
+    // refreshes against a frequency that is not the one assumed, and load the
+    // mode register early. Four stages of de-assertion keep it synchronous.
+    // -----------------------------------------------------------------------
+    reg [3:0] rst_sr = 4'hF;
+    always @(posedge clk_sys) begin
+        if (!pll_locked) rst_sr <= 4'hF;
+        else             rst_sr <= {rst_sr[2:0], 1'b0};
+    end
+    wire sys_reset = rst_sr[3];
+
+    // -----------------------------------------------------------------------
+    // SDRAM
+    // -----------------------------------------------------------------------
+    wire        sd_ready, sd_ack;
+    wire [15:0] sd_rdata;
+    wire        b_req, b_we, b_wr_valid;
+    wire [23:0] b_addr;
+    wire [15:0] b_wdata;
+    wire [1:0]  b_byte_en;
+
+    sdram_ctrl #(
+        .CLK_HZ   (85_125_480),   // PAL. NTSC is 85_909_091; only T_INIT_US
+                                  // and the refresh divider care, and both
+                                  // have slack either way.
+        .ROW_BITS (13)            // 12 for the 128 Mbit AS4C8M16SA
+    ) u_sdram (
+        .clk        (clk_sys),
+        .reset      (sys_reset),
+
+        .req        (b_req),
+        .we         (b_we),
+        .wr_valid   (b_wr_valid),
+        .addr       (b_addr),
+        .wdata      (b_wdata),
+        .byte_en    (b_byte_en),
+        .ack        (sd_ack),
+        .ack_early  (),
+        .rdata      (sd_rdata),
+        .rdata_live (),
+        .ready      (sd_ready),
+
+        .sdram_a    ({A12_SDRAM, A11_SDRAM, A10_SDRAM, A9_SDRAM, A8_SDRAM,
+                      A7_SDRAM,  A6_SDRAM,  A5_SDRAM,  A4_SDRAM, A3_SDRAM,
+                      A2_SDRAM,  A1_SDRAM,  A0_SDRAM}),
+        .sdram_ba   ({BA1_SDRAM, BA0_SDRAM}),
+        // A concatenation is a legal connection to an inout port and keeps the
+        // tristate where it belongs, inside the controller.
+        .sdram_dq   ({DQ15, DQ14, DQ13, DQ12, DQ11, DQ10, DQ9, DQ8,
+                      DQ7,  DQ6,  DQ5,  DQ4,  DQ3,  DQ2,  DQ1, DQ0}),
+        .sdram_dqm  ({UDQM_SDRAM, LDQM_SDRAM}),
+        // Left open on purpose: the controller's sdram_clk is just clk, and
+        // this board wants a phase-shifted copy from the PLL. Driven below.
+        .sdram_clk  (),
+        .sdram_cke  (CKE_SDRAM),
+        .sdram_cs_n (CS_SDRAM),
+        .sdram_ras_n(RAS_SDRAM),
+        .sdram_cas_n(CAS_SDRAM),
+        .sdram_we_n (WE_SDRAM)
+    );
+
+    // See the header. Straight from PLL c0 at +202.5 deg -- no inversion here,
+    // and nothing in the fabric on this path, which is what lets the Fitter
+    // keep the pin on the dedicated PLL1E0 output.
+    assign CLK_SDRAM = clk_sdram_ps;
+
+    // -----------------------------------------------------------------------
+    // Self test
+    // -----------------------------------------------------------------------
+    wire        bist_running, bist_done, bist_failed;
+    wire [23:0] bist_fail_addr;
+    wire [15:0] bist_fail_got, bist_fail_want;
+
+    sdram_bist #(
+        .SWEEP_BITS (16)
+    ) u_bist (
+        .clk       (clk_sys),
+        .reset     (sys_reset),
+        .ready     (sd_ready),
+        .req       (b_req),
+        .we        (b_we),
+        .wr_valid  (b_wr_valid),
+        .addr      (b_addr),
+        .wdata     (b_wdata),
+        .byte_en   (b_byte_en),
+        .ack       (sd_ack),
+        .rdata     (sd_rdata),
+        .running   (bist_running),
+        .done      (bist_done),
+        .failed    (bist_failed),
+        .fail_addr (bist_fail_addr),
+        .fail_got  (bist_fail_got),
+        .fail_want (bist_fail_want)
+    );
 
     // -----------------------------------------------------------------------
     // Safe idle
@@ -137,8 +299,8 @@ module main_top (
     // -----------------------------------------------------------------------
     // LED
     //
-    // 85.1255 MHz / 2^26 = 1.27 Hz; / 2^23 = 10.1 Hz. SD_CS is active low and
-    // U12 inverts it, so the LED is lit while SD_CS is low.
+    // 85.1255 MHz / 2^26 = 1.27 Hz; / 2^24 = 5.1 Hz; / 2^23 = 10.1 Hz. SD_CS is
+    // active low and U12 inverts it, so the LED is lit while SD_CS is low.
     //
     // SD_CS is also the card's DAT3/CS line. Toggling it is harmless here: no
     // clock is driven on SD_CLK, so the card sees no transaction.
@@ -147,9 +309,28 @@ module main_top (
     always @(posedge clk_sys)
         tick <= tick + 26'd1;
 
-    assign SD_CS = !pll_locked  ? 1'b1          // dark
-                 : !grid_locked ? ~tick[22]     // fast flutter
-                                : ~tick[25];    // slow blink
+    assign SD_CS = !pll_locked   ? 1'b1                      // dark
+                 : !grid_locked  ? ~tick[22]                 // fast flutter
+                 : !sd_ready     ? ~tick[24]                 // medium blink
+                 : bist_failed   ? ~(tick[22] & tick[24])    // stutter
+                 : bist_done     ? 1'b0                      // solid lit
+                                 : ~tick[25];                // slow blink
+
+    // fail_addr/fail_got/fail_want have no reader, so Quartus WILL strip them
+    // and report them as removed registers. That is expected and harmless: the
+    // failed flag itself drives the LED, so the comparator that sets it is kept
+    // and the test still detects a bad word -- you just lose the detail of
+    // which one. To recover it, tap them with Signal Tap or In-System Sources
+    // and Probes, which gives them a reader and brings them back.
+    //
+    // Do not try to keep them with a dangling wire: an unread wire is removed
+    // along with everything feeding it, so it buys nothing in Quartus. The
+    // reference below exists only to keep Verilator's lint quiet.
+    //
+    // verilator lint_off UNUSED
+    wire _unused = &{1'b0, bist_running, bist_fail_addr, bist_fail_got,
+                     bist_fail_want, phase, phase_zero, c7m_rise};
+    // verilator lint_on UNUSED
 
 endmodule
 

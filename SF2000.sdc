@@ -1,10 +1,14 @@
 # ---------------------------------------------------------------------------
-# SF2000.sdc -- timing constraints, Rev. 3A MAX 10, milestone 1
+# SF2000.sdc -- timing constraints, Rev. 3A MAX 10, milestone 2
 #
 # Written fresh for Quartus. Do NOT reuse SF2000-FW.sdc from the Trion branch:
 # both are Synopsys SDC, but that file's create_clock targets name Efinity's
 # PLL and ports, so here it would either error or -- worse -- constrain nothing
 # and let the Timing Analyzer report that everything passes.
+#
+# Remember this file is not found automatically: Quartus looks for
+# <revision>.sdc, which is main_top.sdc. It has to be listed explicitly under
+# Assignments -> Settings -> Timing Analyzer.
 # ---------------------------------------------------------------------------
 
 # ---- Reference clock -------------------------------------------------------
@@ -30,6 +34,86 @@ create_clock -name C7M -period 139.683 [get_ports {C7M_3V3}]
 # are its business, not ours.
 derive_pll_clocks
 derive_clock_uncertainty
+
+# ---- SDRAM clock -----------------------------------------------------------
+# main_top drives CLK_SDRAM (P4) straight from the PLL's c0, which carries a
+# +202.5 degree phase shift (rtl/pll85.v has the derivation). Model it as a
+# generated clock on the port so the I/O delays below have something to be
+# relative to.
+#
+# NO -invert HERE. Until the phase shift landed, main_top drove this pin as
+# ~clk_sys and this constraint carried -invert to match. Both moved together.
+# If one ever changes without the other the report stays green while the
+# hardware is half a period out, so treat them as a pair.
+#
+# The shift itself needs no mention below: it is already baked into c0 by
+# derive_pll_clocks, and this generated clock inherits it from its source.
+#
+# The source is the PLL's c0 output pin. The path through the megafunction
+# changes between Quartus versions, so match it with a wildcard and FAIL LOUDLY
+# rather than silently constraining nothing -- which is the failure mode that
+# makes a report look green.
+set pll_c0 [get_pins -compatibility_mode {u_clk|u_pll|*|*|*|clk[0]}]
+
+if {[get_collection_size $pll_c0] == 1} {
+    create_generated_clock -name CLK_SDRAM_out \
+        -source $pll_c0 [get_ports {CLK_SDRAM}]
+    set sdram_constrained 1
+} else {
+    post_message -type critical_warning \
+        "SF2000.sdc: PLL c0 pin matched [get_collection_size $pll_c0] nodes, expected 1."
+    post_message -type critical_warning \
+        "SF2000.sdc: SDRAM I/O timing is NOT CONSTRAINED. Fix the wildcard before trusting any SDRAM timing result."
+    set sdram_constrained 0
+}
+
+# ---- SDRAM I/O timing ------------------------------------------------------
+# Alliance Memory AS4C16M16SA-6, all four read off the AC timing table.
+#
+# tAC IS PER CAS LATENCY, and getting that wrong costs a nanosecond in the
+# optimistic direction. The key-specification table near the front quotes
+# "tAC3 = 5.0 ns" for the -6, where the 3 is the CAS latency, not a revision.
+# This controller runs CL2, and at CL2 the -6 is 6.0 ns -- the slower number,
+# not the faster one. Table 16 gives both:
+#
+#        CL=2    CL=3
+#   -6   6.0     5.0
+#   -7   6.0     5.4
+#
+# If CAS_LAT in sdram_ctrl.v ever changes, change this with it.
+set sd_tAC 6.0  ;# clock to output valid, MAX, AT CL=2
+set sd_tOH 2.5  ;# output data hold, MIN
+set sd_tSU 1.5  ;# address/command/data setup, MIN  (tIS)
+set sd_tH  0.8  ;# address/command/data hold, MIN   (tIH)
+
+if {$sdram_constrained} {
+
+    # Everything the FPGA drives at the memory. DQ appears in both directions.
+    set sdram_out [get_ports { A0_SDRAM  A1_SDRAM  A2_SDRAM  A3_SDRAM
+                               A4_SDRAM  A5_SDRAM  A6_SDRAM  A7_SDRAM
+                               A8_SDRAM  A9_SDRAM  A10_SDRAM A11_SDRAM
+                               A12_SDRAM BA0_SDRAM BA1_SDRAM
+                               CS_SDRAM  RAS_SDRAM CAS_SDRAM WE_SDRAM
+                               CKE_SDRAM LDQM_SDRAM UDQM_SDRAM
+                               DQ0  DQ1  DQ2  DQ3  DQ4  DQ5  DQ6  DQ7
+                               DQ8  DQ9  DQ10 DQ11 DQ12 DQ13 DQ14 DQ15 }]
+
+    set sdram_dq  [get_ports { DQ0  DQ1  DQ2  DQ3  DQ4  DQ5  DQ6  DQ7
+                               DQ8  DQ9  DQ10 DQ11 DQ12 DQ13 DQ14 DQ15 }]
+
+    # FPGA -> memory: the part needs setup before, and hold after, its own
+    # rising edge.
+    set_output_delay -clock CLK_SDRAM_out -max  $sd_tSU     $sdram_out
+    set_output_delay -clock CLK_SDRAM_out -min [expr {-$sd_tH}] $sdram_out
+
+    # Memory -> FPGA: data appears tAC after the memory's edge at the latest
+    # and holds until tOH at the earliest.
+    set_input_delay  -clock CLK_SDRAM_out -max  $sd_tAC $sdram_dq
+    set_input_delay  -clock CLK_SDRAM_out -min  $sd_tOH $sdram_dq
+
+    # The clock pin itself is the reference, not a datapath.
+    set_false_path -to [get_ports {CLK_SDRAM}]
+}
 
 # ---- Static outputs --------------------------------------------------------
 # The bus isolation controls are constants in this milestone. They become real

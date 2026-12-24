@@ -179,7 +179,7 @@ set_location_assignment PIN_L3   -to BA1_SDRAM           ;# CLK0n/IO_134
 set_location_assignment PIN_N3   -to CAS_SDRAM           ;# DPCLK1/IO_159
 set_location_assignment PIN_T5   -to CKE_SDRAM           ;# IO_201
 set_location_assignment PIN_M4   -to CS_SDRAM            ;# DPCLK0/IO_147
-set_location_assignment PIN_V7   -to D7Q                 ;# IO_235
+set_location_assignment PIN_V7   -to DQ7                 ;# IO_235
 set_location_assignment PIN_V3   -to DQ0                 ;# IO_231
 set_location_assignment PIN_U5   -to DQ1                 ;# IO_218
 set_location_assignment PIN_T1   -to DQ10                ;# IO_197

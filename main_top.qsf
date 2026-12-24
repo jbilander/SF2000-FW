@@ -67,6 +67,10 @@ set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-STATED"
 set_global_assignment -name ENABLE_DEVICE_WIDE_RESET OFF
 set_global_assignment -name STRATIX_DEVICE_IO_STANDARD "3.3-V LVTTL"
+#set_global_assignment -name OPTIMIZATION_MODE "AGGRESSIVE PERFORMANCE"
+set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
+#set_global_assignment -name OPTIMIZATION_TECHNIQUE SPEED
+set_global_assignment -name NUM_PARALLEL_PROCESSORS 8
 set_location_assignment PIN_K12 -to C7M_3V3
 set_location_assignment PIN_K18 -to CLKCPU
 set_location_assignment PIN_P4 -to CLK_SDRAM
@@ -168,7 +172,6 @@ set_location_assignment PIN_L3 -to BA1_SDRAM
 set_location_assignment PIN_N3 -to CAS_SDRAM
 set_location_assignment PIN_T5 -to CKE_SDRAM
 set_location_assignment PIN_M4 -to CS_SDRAM
-set_location_assignment PIN_V7 -to D7Q
 set_location_assignment PIN_V3 -to DQ0
 set_location_assignment PIN_U5 -to DQ1
 set_location_assignment PIN_T1 -to DQ10
@@ -182,6 +185,7 @@ set_location_assignment PIN_U6 -to DQ3
 set_location_assignment PIN_V5 -to DQ4
 set_location_assignment PIN_U7 -to DQ5
 set_location_assignment PIN_V6 -to DQ6
+set_location_assignment PIN_V7 -to DQ7
 set_location_assignment PIN_R1 -to DQ8
 set_location_assignment PIN_R2 -to DQ9
 set_location_assignment PIN_N1 -to LDQM_SDRAM
@@ -228,6 +232,8 @@ set_location_assignment PIN_H1 -to RAMSZ0
 set_location_assignment PIN_J1 -to RAMSZ1
 set_location_assignment PIN_K2 -to RAMSZ2
 set_location_assignment PIN_K1 -to RAMSZ3
+set_global_assignment -name VERILOG_FILE rtl/sdram_ctrl.v
+set_global_assignment -name VERILOG_FILE rtl/sdram_bist.v
 set_global_assignment -name SDC_FILE SF2000.sdc
 set_global_assignment -name VERILOG_FILE rtl/sf2000_clk.v
 set_global_assignment -name VERILOG_FILE rtl/clockport.v
@@ -244,4 +250,83 @@ set_global_assignment -name VERILOG_FILE rtl/fastram.v
 set_global_assignment -name VERILOG_FILE rtl/bus_arbiter.v
 set_global_assignment -name VERILOG_FILE rtl/autoconfig_zii.v
 set_global_assignment -name QIP_FILE rtl/pll85.qip
+
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A0_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A1_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A2_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A3_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A4_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A5_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A6_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A7_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A8_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A9_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A10_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A11_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A12_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to BA0_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to BA1_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to CS_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to RAS_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to CAS_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to WE_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to CKE_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to LDQM_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to UDQM_SDRAM
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ0
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ1
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ2
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ3
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ4
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ5
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ6
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ7
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ8
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ9
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ10
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ11
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ12
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ13
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ14
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to DQ15
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ0
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ1
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ2
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ3
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ4
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ5
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ6
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ7
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ8
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ9
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ10
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ11
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ12
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ13
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ14
+set_instance_assignment -name FAST_OUTPUT_ENABLE_REGISTER ON -to DQ15
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ0
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ1
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ2
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ3
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ4
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ5
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ6
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ7
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ8
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ9
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ10
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ11
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ12
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ13
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ14
+set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ15
+
+#set_instance_assignment -name CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" -to DQ3
+#set_instance_assignment -name CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" -to DQ8
+#set_instance_assignment -name SLEW_RATE 2 -to DQ3
+#set_instance_assignment -name SLEW_RATE 2 -to DQ8
+#set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
+
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
+

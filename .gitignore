@@ -8,3 +8,96 @@ work_pt
 work_syn
 
 GW1N-UV9LQ144/GW1N-UV9LQ144.gprj.user
+# =============================================================================
+# Quartus Prime -- generated output
+#
+# Rule of thumb: if Quartus can regenerate it from the .qpf, .qsf, .sdc and the
+# RTL, it does not belong in git. The exceptions are called out at the bottom,
+# and the memory-initialisation one matters more than it looks.
+# =============================================================================
+
+# ---- Compiler databases (large, and rebuilt from scratch every clean build) --
+db/
+incremental_db/
+greybox_tmp/
+hc_output/
+timing/
+.qsys_edit/
+
+# ---- Build products ---------------------------------------------------------
+# output_files/ holds the reports and the bitstreams. Read the Fitter report
+# from here; do not commit it -- it changes on every build and says nothing the
+# sources do not. Ship a released .pof as a GitHub release asset instead.
+output_files/
+simulation/
+*.sof
+*.pof
+*.jic
+*.rbf
+*.rpd
+*.jam
+*.jbc
+*.svf
+
+# ---- Per-build reports and scratch -----------------------------------------
+*.rpt
+*.summary
+*.done
+*.smsg
+*.pin
+*.jdi
+*.sld
+*.qdf
+*.qarlog
+*.sopcinfo
+PLLJ_PLLSPE_INFO.txt
+c5_pin_model_dump.txt
+
+# ---- Per-user, not per-project ----------------------------------------------
+# .qws is the window layout. It is personal, it churns, and it causes conflicts
+# for no benefit.
+*.qws
+*.bak
+*~
+.DS_Store
+
+# ---- IP wizard cosmetics ----------------------------------------------------
+# The PLL wizard emits a pile of files alongside the one that matters. Keep the
+# .v and the .qip (see below); these are for the schematic editor and the
+# copy-paste instantiation box, and are regenerated on demand.
+*.bsf
+*.cmp
+*.ppf
+*_bb.v
+*_inst.v
+*_syn.v
+
+# =============================================================================
+# DO commit these -- listed so nobody adds a broader rule later that eats them
+# =============================================================================
+#
+#   *.qpf                 project file
+#   *.qsf                 device, global assignments, source list
+#   *.sdc                 timing constraints
+#   sf2000_rev3a_pins.tcl pin assignments
+#   rtl/*.v               the design
+#   <pll>.v  <pll>.qip    PLL wizard output that the build actually needs
+#   *.qsys                Platform Designer, if it ends up being used
+#
+# ---- AND THE ONE THAT BITES --------------------------------------------------
+#
+# Memory initialisation files are SOURCE, not output. If the driver ROM ends up
+# in M9K or UFM it arrives as a .mif or .hex, and a blanket "*.hex" or "*.mif"
+# rule will silently drop it. The failure is quiet and convincing: the array
+# constant-folds to zero, the synthesiser prunes the read port, the board
+# enumerates perfectly and serves nothing but zeroes -- the same trap the
+# Base64 build log checks for with "grep -c CG371".
+#
+# So: no *.mif or *.hex rule above, on purpose. If one is ever added, negate it
+# for the real images, e.g.
+#
+#     *.hex
+#     !rtl/sfsd.hex
+#
+# and check the Fitter report's M9K count after every build. The resource
+# counts are the figure that cannot be misread.

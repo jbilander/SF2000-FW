@@ -331,21 +331,55 @@ set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ13
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ14
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ15
 
-# DQ3 (U6) and DQ8 (R1) are the two DQ balls whose output registers refused to
-# pack into the IOE, and before the clock phase was fixed they were the only
-# two write paths failing -- 5.428 and 5.438 ns against 3.032 elsewhere.
+# DQ3 (U6) and DQ8 (R1) are the slowest two write paths on the part, and they
+# are the ONLY two of the sixteen DQ balls that are also bank VREF pins --
+# VREFB3N0 and VREFB2N0. At Slow 85 C they come in at +0.911 and +0.953 with a
+# 1.79 ns gap to every other write path.
 #
-# Drive strength and slew rate are NOT the answer, twice over. First,
-# CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" is not a valid strength for 3.3-V
-# LVTTL on MAX 10, so the assignment is silently discarded. Second, the
-# premise is wrong: through that same buffer, dq_oe~_Duplicate_3 -> DQ3 is
-# 3.636 ns while dq_out[3] -> DQ3 is 5.428 ns. A slow pad would slow both
-# equally. It is a register packing refusal, not a slow ball -- and neither
-# pin is marked reduced-speed in Intel's pinout.
+# IT IS THE PAD, NOT THE PACKING. An earlier version of this comment called it
+# a register packing refusal. The full path report disproves that: dq_out[3]
+# sits in DDIOOUTCELL_X11_Y0_N25, so it IS packed, and all 70 FAST_*_REGISTER
+# assignments above are honoured (16 input + 54 output, per register packing).
+# The entire 2.4 ns is one stage, the pad output buffer on the DATA path:
 #
-# Timing now closes at all three corners without touching them (+0.391 ns at
-# Slow 85 C), so this is recorded rather than acted on. Moving them to U8/R6
-# measured +1.149/+1.291, which is the fallback if more margin is wanted.
+#     DQ3~output|o          4.471 ns
+#     an ordinary DQ pin    2.075 ns
+#
+# while OE-to-output on those same pads is completely normal (DQ3 2.501,
+# DQ15 2.511). Whatever the mechanism -- most likely the VREF distribution
+# network's capacitance hanging off the pad -- it belongs to the pad.
+#
+# DRIVE STRENGTH IS A CLOSED AVENUE. Settled by experiment, three builds:
+#
+#     CURRENT_STRENGTH_NEW "MAXIMUM CURRENT"   not a valid value; discarded
+#                                              silently, told us nothing
+#     CURRENT_STRENGTH_NEW "16MA"              Error (169055) -> "Can't fit
+#                                              design in device". FATAL, no
+#                                              bitstream at all
+#     CURRENT_STRENGTH_NEW "8MA"               accepted, and changed NOTHING
+#
+# The 8 mA build produced byte-identical timing reports to the build without
+# the assignment, and a thermal power estimate matching to 0.01 mW. The Power
+# Analyzer simulates the I/O buffers against the board trace model, so a real
+# change from 4 mA to 8 mA would have moved that number. It did not move, so
+# these pins were ALREADY at 8 mA -- Quartus defaults 3.3-V LVTTL to maximum.
+#
+# And 8 mA IS the maximum. From the MAX 10 General Purpose I/O User Guide,
+# "Programmable Current Strength Settings":
+#
+#     3.3 V LVTTL                  8, 4
+#     3.0 V LVTTL / 3.0 V LVCMOS   16, 12, 8, 4
+#     2.5 V LVTTL / 2.5 V LVCMOS   16, 12, 8, 4
+#
+# So there is nothing above where the pins already sit, and the 2.4 ns is not
+# current-limited. Do not try this again. The only remaining lever is the
+# layout.
+#
+# Timing closes at all three corners without touching any of this (+0.853 ns
+# at Slow 85 C after the phase was balanced). Moving DQ3/DQ8 to ordinary pads
+# would leave writes bounded by the dq_oe paths at +2.702; re-balancing the
+# phase afterwards (9 taps less, 6132 ps) puts both sides near +1.77, about
+# double. That is two vias in KiCad -- deferred, not dismissed.
 
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
 

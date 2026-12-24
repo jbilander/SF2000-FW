@@ -18,39 +18,88 @@
 // promotes it to CLKCTRL_PLL1E0 -- the dedicated path. Any other counter would
 // reach that pin through the global clock network and general routing, which is
 // what warning 15064 already complains about for CLKCPU ("jitter performance
-// depends on switching rate of other design elements"). With about 230 ps of
-// margin at the slow corner, that is not a trade worth making.
+// depends on switching rate of other design elements"). Confirmed in the fit:
+// c0 takes PLL1E0 and no global clock at all, because it drives nothing inside
+// the chip.
 //
 // So the SDRAM clock stays on c0 and the phase shift goes there. The internal
-// 85 MHz clock moves to c2 at zero phase, which leaves clk_sys and clk_cpu
-// edge-aligned exactly as they were before.
+// 85 MHz clock is c2 at zero phase, which leaves clk_sys and clk_cpu
+// edge-aligned exactly as they were before any of this.
 //
-// THE PHASE NUMBER
+// THE PHASE NUMBER: 7067 ps = 218.57 degrees = 68 taps
 //
-// The SDRAM clock has to arrive 6.32 ns or more after the controller's launch
-// edge for writes to meet tIS at the memory, and 6.84 ns or less for read data
-// to still make setup at the capture flop. Measured, Slow 1200 mV 85 C:
+// Writes need the SDRAM clock LATE so the memory meets tIS. Reads need it
+// EARLY so data still makes setup at the capture flop. The two move
+// one-for-one with the phase in opposite directions, so there is exactly one
+// best value and it sits wherever the two slacks are equal. Measured at
+// Slow 1200 mV 85 C, reads and writes reported separately by timing_split.tcl:
 //
-//     phase 5.820 ns (a plain inversion)    writes -0.500   reads +1.017
+//     5820 ps  (a plain inversion)   writes -0.500   reads  +1.017
+//     6548 ps  (63 taps)             writes +0.391   reads  +1.373
+//     7067 ps  (68 taps)             writes +0.911   reads  +0.853   <- here
 //
-// Both sides move one-for-one with the phase, so the window is 6.320 .. 6.837
-// and the centre is 6.579. The PLL quantises phase to 1/8 of a VCO period;
-// with M=96, N=1 the VCO is 687.273 MHz, so the step is 181.88 ps and 36 steps
-// lands on 6.5476 ns -- 202.50 degrees exactly, no rounding error, and about
-// +230 ps on the tighter side.
+// The first row is what `~clk_sys` in main_top used to give: writes missed by
+// half a nanosecond. 63 taps was the first value that closed. It closed with
+// writes binding at +0.391 while reads idled at +1.373 -- nearly a nanosecond
+// of margin sitting on the side that was not limiting anything. Moving 519 ps
+// from reads to writes brings both to about +0.88.
 //
-// 202.5 deg is 180 + 22.5: the old inversion plus one and a half steps. Under
-// PAL the same bitstream gives 6.608 ns, because the shift is implemented as
-// VCO taps and therefore scales with the input. PAL is the slower standard and
-// gains margin on both sides, so constraining at NTSC covers both.
+// 68 taps is the OPTIMUM, not just an improvement. The true balance point is
+// +0.882 at 7039 ps; 67 taps gives +0.798 and 69 gives +0.759, so neither
+// neighbour is better and the quantisation will not let you closer. 0.391 ->
+// 0.853 is 2.18x on the binding side for one changed number.
+//
+// A single worst-case number per clock domain -- which is all the compilation
+// log prints -- cannot show any of this. It reported 0.391 and said nothing
+// about the 1.373 going to waste beside it.
+//
+// RESOLUTION. Phase quantises to 1/8 of a VCO period. Two Fitter reports fix
+// the step empirically: 6548 and 7067 ps are both whole multiples only of
+// 103.93 ps, at 63 and 68 steps. That puts the VCO near 1202.7 MHz, so
+// M=168, N=1, C=14/28/14 -- NOT the M=96, C0=8, 687 MHz that this project's
+// comments claimed for the old two-output PLL. Requesting 7093 got 7067 back,
+// rounded down to the nearest tap; 7067 is written here so that the stated
+// value and the implemented one agree.
+//
+// Under PAL the same bitstream gives 7132 ps, because the shift is VCO taps
+// and so scales with the input. PAL is the slower standard and gains margin on
+// both sides, which is why constraining at NTSC covers both.
+//
+// HOLD is not a limit here. Write hold needs phase <= tCK - tIH = 10840 ps,
+// and the measured hold slack on this clock is +5.030 at the slow corner.
+//
+// WHAT NOW LIMITS WRITES, AND WHY IT IS NOT A PACKING PROBLEM
+//
+// The binding write path is dq_out[3] -> DQ3 at +0.911, with dq_out[8] -> DQ8
+// at +0.953 and then a 1.79 ns gap to everything else. I previously called
+// that a register packing refusal. THAT WAS WRONG, and the full path report
+// says so: dq_out[3] sits in DDIOOUTCELL_X11_Y0_N25, so it is packed, and all
+// 70 FAST_*_REGISTER assignments are honoured (16 input + 54 output).
+//
+// The entire 2.4 ns lives in one stage, the pad buffer itself:
+//
+//     DQ3~output|o   4.471 ns        ordinary DQ pin   2.075 ns
+//
+// while OE-to-output on the very same pads is normal (DQ3 2.501, DQ15 2.511).
+// DQ3 is U6 = VREFB3N0 and DQ8 is R1 = VREFB2N0 -- the only two of the sixteen
+// DQ balls that are also bank VREF pins. Whether the mechanism is the VREF
+// network's capacitance hanging off those pads or something else inside the
+// buffer, it is a property of the PAD and no assignment will change it. Drive
+// strength cannot be the answer either: see the note in main_top.qsf.
+//
+// So the remaining lever is the board. Moving DQ3/DQ8 to ordinary pads would
+// leave writes bounded by the dq_oe paths at +2.702; re-balancing the phase
+// afterwards (9 taps less, 6132 ps) would put both sides near +1.77, roughly
+// double what this file achieves. That is a two-via layout change, deferred
+// but not dismissed.
 //
 // IF A BUILD DISAGREES, read the achieved value back from the Fitter log:
 //
 //     Info (15099): Implementing clock multiplication of 12, clock division
-//     of 1, and phase shift of 202 degrees (6548 ps) for ... wire_pll1_clk[0]
+//     of 1, and phase shift of 219 degrees (7067 ps) for ... wire_pll1_clk[0]
 //
-// and move by whole steps of 181.88 ps. 35 steps (6.3657 ns) and 37 steps
-// (6.7295 ns) both still close, so there is one step of room either way.
+// then re-run timing_split.tcl rather than trusting the single worst-case
+// number, and move in whole taps of 103.93 ps.
 //
 // EQUIVALENT WIZARD SETTINGS, if this ever has to be regenerated
 //
@@ -61,9 +110,9 @@
 //   PLL type ................... select automatically
 //   Operation mode ............. normal, compensate c2
 //   areset ..................... keep      locked ..... keep
-//   c0 ......... mult 12, div 1, 50 %, phase shift 202.50 deg   -> CLK_SDRAM
-//   c1 ......... mult  6, div 1, 50 %, phase shift   0.00 deg   -> CLKCPU
-//   c2 ......... mult 12, div 1, 50 %, phase shift   0.00 deg   -> clk_sys
+//   c0 ......... mult 12, div 1, 50 %, phase shift 7067 ps      -> CLK_SDRAM
+//   c1 ......... mult  6, div 1, 50 %, phase shift    0 ps      -> CLKCPU
+//   c2 ......... mult 12, div 1, 50 %, phase shift    0 ps      -> clk_sys
 //
 // Enter FACTORS, never target frequencies: a ratio keeps tracking the input, so
 // one bitstream serves PAL and NTSC. A typed frequency pins it to one standard.
@@ -74,9 +123,9 @@
 module pll85 (
     input  wire areset,
     input  wire inclk0,
-    output wire c0,         // 85 MHz, +202.5 deg -- out to the SDRAM on P4
-    output wire c1,         // 42 MHz,    0 deg   -- out to the 68SEC000 on K18
-    output wire c2,         // 85 MHz,    0 deg   -- internal logic
+    output wire c0,         // 85 MHz, +218.57 deg -- out to the SDRAM on P4
+    output wire c1,         // 42 MHz,    0 deg    -- out to the 68SEC000, K18
+    output wire c2,         // 85 MHz,    0 deg    -- internal logic
     output wire locked
 );
 
@@ -133,11 +182,12 @@ module pll85 (
     defparam
         altpll_component.bandwidth_type          = "AUTO",
 
-        // c0 -- SDRAM clock. 6548 ps is 36 VCO taps; see the header.
+        // c0 -- SDRAM clock. 7067 ps is 68 VCO taps; see the header. This is
+        // the measured optimum, NOT a round number, and not a guess.
         altpll_component.clk0_divide_by          = 1,
         altpll_component.clk0_duty_cycle         = 50,
         altpll_component.clk0_multiply_by        = 12,
-        altpll_component.clk0_phase_shift        = "6548",
+        altpll_component.clk0_phase_shift        = "7067",
 
         // c1 -- CPU clock, unchanged.
         altpll_component.clk1_divide_by          = 1,
@@ -154,7 +204,7 @@ module pll85 (
 
         // Compensate the output that clocks the registers. That used to be c0
         // and is now c2; compensation shifts every output together, so the
-        // 202.5 deg between c0 and c2 is unaffected either way.
+        // 218.57 deg between c0 and c2 is unaffected either way.
         altpll_component.compensate_clock        = "CLK2",
 
         // 139683 ps = 7.15909 MHz, NTSC. Must agree with create_clock in

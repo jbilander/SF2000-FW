@@ -62,13 +62,14 @@ module tb_sdram_sf2000;
     always #(HALF) clk = ~clk;
 
     // The clock the memory actually receives. On the board this is the PLL's
-    // c0 at +202.5 degrees, not an inversion of the controller's clock -- see
-    // rtl/pll85.v. Override to sweep it: -DPHASE_DEG=180 reproduces the old
-    // inversion, which is what every run before timing closure tested.
+    // c0 at +218.57 degrees (7067 ps, 68 VCO taps), not an inversion of the
+    // controller's clock -- see rtl/pll85.v. Override to sweep it:
+    // -DPHASE_DEG=180 reproduces the old inversion, which is what every run
+    // before timing closure tested, and 202.5 the first value that closed.
 `ifdef PHASE_DEG
     localparam real PHASE_DEG_V = `PHASE_DEG;
 `else
-    localparam real PHASE_DEG_V = 202.5;
+    localparam real PHASE_DEG_V = 218.57;
 `endif
     localparam real SHIFT = PERIOD * PHASE_DEG_V / 360.0;
 

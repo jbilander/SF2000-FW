@@ -51,7 +51,7 @@ module sf2000_clk #(
     input  wire       C7M,          // 7 MHz from U17, ball K12
 
     output wire       clk_sys,      // 85 MHz, internal logic
-    output wire       clk_sdram_ps,    // 85 MHz at +202.5 deg, out to U11 on P4
+    output wire       clk_sdram_ps,    // 85 MHz at +218.57 deg, out to U11 (P4)
     output wire       clk_cpu,      // 42 MHz, out to the 68SEC000 on K18
     output wire       pll_locked,   // the PLL's own lock flag
 
@@ -71,26 +71,32 @@ module sf2000_clk #(
     // Three outputs, and which counter carries which clock is forced by the
     // silicon rather than chosen:
     //
-    //   c0  85 MHz  +202.5 deg   -> CLK_SDRAM (P4)
+    //   c0  85 MHz  +218.57 deg  -> CLK_SDRAM (P4)        7067 ps, 68 taps
     //   c1  42 MHz     0 deg     -> CLKCPU (K18)
     //   c2  85 MHz     0 deg     -> everything inside the FPGA
     //
     // c0 has to be the SDRAM clock because only C0 can reach the dedicated
     // external clock output; P4 is PLL1_CLKOUTp and anything else would get
-    // there through the global network and general routing. The 202.5 deg
-    // replaces what used to be a plain `~clk_sys` inversion in main_top and is
-    // what makes SDRAM writes meet tIS without costing reads their setup.
+    // there through the global network and general routing. The 218.57 deg
+    // replaces what used to be a plain `~clk_sys` inversion in main_top, and
+    // the exact value is the measured balance point between SDRAM write setup
+    // and read setup -- not a round number. Do not tidy it.
     //
     // c2 is the old c0: same factors, zero phase. clk_sys and clk_cpu are
     // therefore still edge-aligned, and nothing in the grid logic below or in
     // the eventual bus interface sees any change.
     //
-    // M=96, N=1, C=8/16/8 gives a VCO of 687.273 MHz at NTSC, inside range.
+    // M=168, N=1, C=14/28/14 gives a VCO near 1202.7 MHz at NTSC, in range.
+    // An earlier version of this comment said M=96, C=8/16, VCO 687 MHz. That
+    // was wrong, and it mattered: it implies a 181.88 ps phase step when the
+    // real one is 103.93 ps, so phase requests land on different taps than
+    // predicted. The two figures the Fitter has reported, 6548 and 7067 ps,
+    // are whole multiples only of 103.93.
     // -----------------------------------------------------------------------
     pll85 u_pll (
         .areset (1'b0),
         .inclk0 (C7M),
-        .c0     (clk_sdram_ps),    // 85.1255 MHz PAL / 85.9091 NTSC, shifted
+        .c0     (clk_sdram_ps),    // shifted +218.57 deg; see pll85.v
         .c1     (clk_cpu),      // 42.5627 MHz PAL / 42.9545 NTSC
         .c2     (clk_sys),      // 85.1255 MHz PAL / 85.9091 NTSC
         .locked (pll_locked)

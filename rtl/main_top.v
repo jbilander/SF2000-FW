@@ -21,16 +21,25 @@
 //
 // SDRAM CLOCK
 //
-// CLK_SDRAM (P4) is driven straight from the PLL's c0, which carries a +202.5
-// degree phase shift. The memory sees its rising edge 6.55 ns after the
-// controller launches, where a plain `~clk_sys` inversion gave 5.82 ns.
+// CLK_SDRAM (P4) is driven straight from the PLL's c0, which carries a
+// +218.57 degree phase shift -- 7067 ps, 68 VCO taps. The memory sees its
+// rising edge 7.067 ns after the controller launches, where a plain
+// `~clk_sys` inversion gave 5.820 ns.
 //
-// That number is a timing-closure result, not a preference, and the derivation
-// lives in the header of rtl/pll85.v. The short version: writes need 6.32 ns or
-// more to meet tIS at the memory, reads need 6.84 ns or less to still make
-// setup at the capture flop, and the inversion sat half a nanosecond outside
-// that window on the write side. Measured at Slow 1200 mV 85 C with the
-// inversion in place: writes -0.500, reads +1.017.
+// That number is a measured optimum and the derivation lives in the header of
+// rtl/pll85.v. The short version: writes need the memory's clock late to meet
+// tIS, reads need it early to make setup at the capture flop, the two move
+// one-for-one in opposite directions, and 68 taps is the tap nearest where
+// they are equal. Measured at Slow 1200 mV 85 C:
+//
+//     inversion, 5820 ps    writes -0.500   reads +1.017
+//     68 taps,   7067 ps    writes +0.911   reads +0.853
+//
+// Writes are now limited by dq_out[3] -> DQ3 and dq_out[8] -> DQ8, which are
+// 2.4 ns slower than the other fourteen in the pad buffer alone. That is a
+// property of those two pads (U6 and R1 are the bank VREF pins) and no
+// assignment changes it; moving them in the layout is the only remaining
+// lever, and it is worth about 2x. See pll85.v and main_top.qsf.
 //
 // P4 is PLL1_CLKOUTp, the dedicated external PLL output, and WE_SDRAM sits on
 // its complement N4. Those are NOT mutually exclusive, which an earlier version
@@ -157,7 +166,7 @@ module main_top (
     // Clocks
     // -----------------------------------------------------------------------
     wire       clk_sys;       // 85.1255 MHz PAL / 85.9091 MHz NTSC
-    wire       clk_sdram_ps;     // the same, shifted +202.5 deg, for U11
+    wire       clk_sdram_ps;     // the same, shifted +218.57 deg, for U11
     wire       clk_cpu;       // half of it, out to the 68SEC000
     wire       pll_locked;
     wire       grid_locked;
@@ -250,7 +259,7 @@ module main_top (
         .sdram_we_n (WE_SDRAM)
     );
 
-    // See the header. Straight from PLL c0 at +202.5 deg -- no inversion here,
+    // See the header. Straight from PLL c0 at +218.57 deg -- no inversion here,
     // and nothing in the fabric on this path, which is what lets the Fitter
     // keep the pin on the dedicated PLL1E0 output.
     assign CLK_SDRAM = clk_sdram_ps;

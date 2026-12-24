@@ -67,9 +67,18 @@ set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-STATED"
 set_global_assignment -name ENABLE_DEVICE_WIDE_RESET OFF
 set_global_assignment -name STRATIX_DEVICE_IO_STANDARD "3.3-V LVTTL"
-#set_global_assignment -name OPTIMIZATION_MODE "AGGRESSIVE PERFORMANCE"
+
+# "STANDARD FIT" already IS maximum Fitter effort -- the log says so:
+# "Fitter is performing a Standard Fit compilation using maximum Fitter
+# effort to optimize design performance". There is nothing above it.
+#
+# OPTIMIZATION_MODE "AGGRESSIVE PERFORMANCE" and OPTIMIZATION_TECHNIQUE SPEED
+# were both tried against the SDRAM timing problem and both made it WORSE:
+# physical synthesis reported "estimated slack improvement of 0 ps" from both
+# algorithms, logic cells went 619 -> 684, and packed output registers dropped
+# 54 -> 38 because dq_oe stopped packing. Worst-case slack did not move.
+# Do not add them back without re-measuring.
 set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
-#set_global_assignment -name OPTIMIZATION_TECHNIQUE SPEED
 set_global_assignment -name NUM_PARALLEL_PROCESSORS 8
 set_location_assignment PIN_K12 -to C7M_3V3
 set_location_assignment PIN_K18 -to CLKCPU
@@ -322,11 +331,21 @@ set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ13
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ14
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ15
 
-#set_instance_assignment -name CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" -to DQ3
-#set_instance_assignment -name CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" -to DQ8
-#set_instance_assignment -name SLEW_RATE 2 -to DQ3
-#set_instance_assignment -name SLEW_RATE 2 -to DQ8
-#set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
+# DQ3 (U6) and DQ8 (R1) are the two DQ balls whose output registers refused to
+# pack into the IOE, and before the clock phase was fixed they were the only
+# two write paths failing -- 5.428 and 5.438 ns against 3.032 elsewhere.
+#
+# Drive strength and slew rate are NOT the answer, twice over. First,
+# CURRENT_STRENGTH_NEW "MAXIMUM CURRENT" is not a valid strength for 3.3-V
+# LVTTL on MAX 10, so the assignment is silently discarded. Second, the
+# premise is wrong: through that same buffer, dq_oe~_Duplicate_3 -> DQ3 is
+# 3.636 ns while dq_out[3] -> DQ3 is 5.428 ns. A slow pad would slow both
+# equally. It is a register packing refusal, not a slow ball -- and neither
+# pin is marked reduced-speed in Intel's pinout.
+#
+# Timing now closes at all three corners without touching them (+0.391 ns at
+# Slow 85 C), so this is recorded rather than acted on. Moving them to U8/R6
+# measured +1.149/+1.291, which is the fallback if more margin is wanted.
 
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
 

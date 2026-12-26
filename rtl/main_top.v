@@ -165,17 +165,18 @@ module main_top (
     // -----------------------------------------------------------------------
     // Clocks
     // -----------------------------------------------------------------------
-    wire       clk_sys;       // 85.1255 MHz PAL / 85.9091 MHz NTSC
-    wire       clk_sdram_ps;     // the same, shifted +218.57 deg, for U11
-    wire       clk_cpu;       // half of it, out to the 68SEC000
+    wire       clk_sys;       // 170.251 MHz PAL / 171.818 MHz NTSC
+    wire       clk_sdram_ps; // the same, shifted +450.00 deg, for U11
+    wire       clk_cap;      // the same, shifted +237.86 deg, read capture
+    wire       clk_cpu;      // a quarter of it, out to the 68SEC000
     wire       pll_locked;
     wire       grid_locked;
-    wire [3:0] phase;
+    wire [4:0] phase;        // 5 bits now: the grid is 24 ticks, not 12
     wire       phase_zero;
     wire       c7m_rise;
 
     sf2000_clk #(
-        .DIV       (12),
+        .DIV       (24),
         .PHASE_OFS (0),       // measure against CLK7M on L8 and set properly
         .SLIP_TOL  (3),
         .LOCK_RUN  (15)
@@ -183,6 +184,7 @@ module main_top (
         .C7M         (C7M_3V3),
         .clk_sys     (clk_sys),
         .clk_sdram_ps(clk_sdram_ps),
+        .clk_cap     (clk_cap),
         .clk_cpu     (clk_cpu),
         .pll_locked  (pll_locked),
         .phase       (phase),
@@ -220,12 +222,16 @@ module main_top (
     wire [1:0]  b_byte_en;
 
     sdram_ctrl #(
-        .CLK_HZ   (85_125_480),   // PAL. NTSC is 85_909_091; only T_INIT_US
+        .CLK_HZ   (170_250_960),  // PAL. NTSC is 171_818_182; only T_INIT_US
                                   // and the refresh divider care, and both
-                                  // have slack either way.
-        .ROW_BITS (13)            // 12 for the 128 Mbit AS4C8M16SA
+                                  // have slack either way. Note this now sizes
+                                  // init_cnt via $clog2 -- a stale value here
+                                  // no longer silently truncates the 100 us
+                                  // power-up wait, it just mis-sizes it.
+        .ROW_BITS (12)            // IS42S16800J-5: 2M x16 x4, rows A0-A11
     ) u_sdram (
         .clk        (clk_sys),
+        .clk_cap    (clk_cap),    // read capture, +237.86 deg; see sdram_ctrl.v
         .reset      (sys_reset),
 
         .req        (b_req),

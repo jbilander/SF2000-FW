@@ -88,14 +88,40 @@ module sdram_model_checked #(
 
     initial begin t_in_chg = -1000.0; t_clk_edge = -1000.0; end
 
-    always @(a or ba or dqm or cke or cs_n or ras_n or cas_n or we_n or dq) begin
-        t_in_chg = $realtime;
-        // tIH: nothing may move until T_IH_NS after the edge we just passed.
-        if (init_done && (t_clk_edge > 0.0)
-                      && (($realtime - t_clk_edge) < T_IH_NS)
-                      && ($realtime != t_clk_edge))
-            err("tIH violated: input changed too soon after the CLK edge");
-    end
+    task stamp_input;
+        begin
+            t_in_chg = $realtime;
+            // tIH: nothing may move until T_IH_NS after the edge we just passed.
+            if (init_done && (t_clk_edge > 0.0)
+                          && (($realtime - t_clk_edge) < T_IH_NS)
+                          && ($realtime != t_clk_edge))
+                err("tIH violated: input changed too soon after the CLK edge");
+        end
+    endtask
+
+    always @(a or ba or dqm or cke or cs_n or ras_n or cas_n or we_n)
+        stamp_input;
+
+    // dq SEPARATELY, and only while the model is not driving it.
+    //
+    // This was in the list above, unconditionally, and that was wrong: during a
+    // read the model's OWN tAC-delayed output lands on dq and re-triggered the
+    // block, stamping t_in_chg and then failing the tIS check at the model's
+    // own next clock edge. The model was setup-checking its own output.
+    //
+    // It stayed hidden for the whole project because at 85.9 MHz tAC 5.0 ns
+    // leaves 6.64 ns to the next edge, comfortably past tIS 1.5. At 171.8 MHz
+    // tAC 4.8 of a 5.820 ns period leaves 1.02 ns and it fires on every single
+    // read -- 542 of them in one DTACK run, all spurious. dq is an input to
+    // this model only when the controller drives it, which is exactly !dq_oe.
+    // Rise immediately with dq_oe, fall tAC+margin after it. Written as an OR
+    // of the immediate signal and a delayed copy rather than as a delayed
+    // non-blocking assignment: Verilator did not honour `<= #d` here, the gate
+    // fell early, and the release to Z was still being stamped.
+    wire dq_oe_late; assign #(T_AC_NS + 0.2) dq_oe_late = dq_oe;
+    wire dq_driving = dq_oe || dq_oe_late;
+
+    always @(dq) if (!dq_driving) stamp_input;
 
     // tAC modelled explicitly. Without it the model presents read data the
     // instant its clock edge arrives, which hides the entire read-capture
@@ -103,6 +129,23 @@ module sdram_model_checked #(
     // sampling edge sits relative to that is the difference between a design
     // that closes and one that misses by 2.5 ns.
     assign #T_AC_NS dq = dq_oe ? dq_o : 16'bz;
+    // Is the MODEL driving dq, as seen at the pin? The tIS/tIH watcher below
+    // gates on this, and getting it right took three attempts:
+    //
+    //   raw dq_oe        -- misses the tail. dq_oe drops at the clock edge but
+    //                       the pin does not go to Z until tAC later, so the
+    //                       release was stamped as an input change.
+    //   assign #tAC      -- races. The gate and the data it gates then change
+    //                       at the same instant and the watcher can evaluate
+    //                       first, so it still fired on every read.
+    //   rise early, fall late (below) -- correct, and obviously so: the window
+    //                       strictly contains every transition the model's own
+    //                       output path can cause.
+    //
+    // Together these accounted for all 542 false tIS violations at 24x. None
+    // of them existed at 12x, where tAC 5.0 of an 11.64 ns period leaves
+    // 6.64 ns to the next edge and the check passed by luck rather than by
+    // being right.
     wire [3:0] cmd = {cs_n, ras_n, cas_n, we_n};
 
     localparam [3:0] C_NOP = 4'b0111, C_ACT = 4'b0011, C_RD  = 4'b0101,

@@ -36,6 +36,66 @@
 #
 # -------------------------------------------------------------------------- #
 
+# ===========================================================================
+# SF2000 -- MAX 10 10M04SCU324C8G -- 24x SDRAM / CL3 build
+#
+# READ THIS BEFORE CHANGING ANY I/O ASSIGNMENT IN BANK 2.
+#
+# The SDRAM runs at 24x the 7 MHz colour clock = 171.818 MHz (NTSC), 4x the
+# 42.95 MHz CPU clock. That is what buys zero wait states. Everything below
+# about bank 2 exists to make a 171.8 MHz clock come out of pin P4.
+#
+# ---------------------------------------------------------------------------
+# BANK 2 IS SET TO 3.0-V LVTTL. THE BOARD FEEDS IT 3.3 V. THIS IS DELIBERATE.
+# ---------------------------------------------------------------------------
+# Do not "fix" this back to 3.3-V LVTTL. It was measured, both ways:
+#
+#   I/O standard on CLK_SDRAM   MPW slack   buffer needs   implied ceiling
+#   3.3-V LVTTL,  8 mA            -2.180      5.090 ns        98 MHz
+#   3.0-V LVTTL, 16 mA            +1.376      1.534 ns       326 MHz
+#   3.0-V LVTTL, 12 mA            +1.376      1.534 ns       326 MHz  <-- used
+#
+# At 3.3 V the Fitter refused outright:
+#   Critical Warning (176584): ... output clock frequency of 172 MHz, but
+#   target device can support only maximum output clock frequency of 125 MHz
+# and minimum pulse width on CLK_SDRAM_out came out NEGATIVE -- the buffer
+# physically could not make the edge. At 3.0 V the warning is gone and the
+# pulse width check passes at all three corners (+1.376 slow 85C, +1.376 slow
+# 0C, +1.820 fast). 326 MHz against the 171.8 we need.
+#
+# IT IS THE I/O STANDARD, NOT THE DRIVE CURRENT. An earlier version of this
+# header said the opposite, in capitals, and the 12 mA build disproved it:
+# 12 mA and 16 mA give BYTE-IDENTICAL minimum pulse width at every corner. The
+# whole 5.090 -> 1.534 ns came from 3.3-V LVTTL -> 3.0-V LVTTL. What the drive
+# current does change is the output buffer delay:
+#
+#   CLK_SDRAM~output|o   16 mA  2.882 ns
+#                        12 mA  3.003 ns    (+0.121)
+#
+# So the 0.3 V is not an entry ticket to the fix -- it IS the fix. MAX 10 just
+# does not offer 16 mA on 3.3-V LVTTL (8 and 4 only; 3.3-V LVCMOS has only 2),
+# which is why the first working build happened to pair the two changes and why
+# the wrong conclusion looked right for a while.
+#
+# WHY RUNNING IT AT 3.3 V IS SAFE:
+#   * Same buffer. 3.3-V and 3.0-V LVTTL select drive configurations of one
+#     I/O structure, not different silicon.
+#   * Same thresholds. Both are VIL 0.8 / VIH 1.7, so inputs are unaffected.
+#   * 3.3 V is inside the device absolute VCCIO max of 3.465 V.
+#   * The buffer drives HARDER at 3.3 V than at the 3.0 V Quartus models, so
+#     edges get faster, not slower, and the reported margin is conservative.
+#
+# WHAT IT COSTS, so nobody is surprised later:
+#   1. Reported margins describe 3.0 V and the board runs 3.3. Expected to be
+#      pessimistic, but no datasheet covers the combination.
+#   2. More ground bounce / SSN than the same drive at 3.0 V would give.
+#      See the SSN note above the bank 2 assignments.
+#   3. UNVALIDATED ON HARDWARE until a board runs it.
+#
+# If a future build mysteriously fails at 24x, suspect this before the RTL.
+# To fall back to 12x: rtl/pll85.qip is still in the project below, and
+# rtl/sdram_ctrl.v documents the parameter set to revert to.
+# ===========================================================================
 
 set_global_assignment -name FAMILY "MAX 10 FPGA"
 set_global_assignment -name DEVICE 10M04SCU324C8G
@@ -349,7 +409,9 @@ set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ15
 # DQ15 2.511). Whatever the mechanism -- most likely the VREF distribution
 # network's capacitance hanging off the pad -- it belongs to the pad.
 #
-# DRIVE STRENGTH IS A CLOSED AVENUE. Settled by experiment, three builds:
+# DRIVE STRENGTH IS A CLOSED AVENUE *ON A 3.3-V LVTTL PIN*. Settled by
+# experiment, three builds. Read the scope line at the end of this block
+# before concluding anything about CLK_SDRAM, which IS at 16 mA, further down.
 #
 #     CURRENT_STRENGTH_NEW "MAXIMUM CURRENT"   not a valid value; discarded
 #                                              silently, told us nothing
@@ -371,15 +433,201 @@ set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ15
 #     3.0 V LVTTL / 3.0 V LVCMOS   16, 12, 8, 4
 #     2.5 V LVTTL / 2.5 V LVCMOS   16, 12, 8, 4
 #
-# So there is nothing above where the pins already sit, and the 2.4 ns is not
-# current-limited. Do not try this again. The only remaining lever is the
-# layout.
+# So there is nothing above where DQ3 and DQ8 sit, and the 2.4 ns is not
+# current-limited. Do not try this again ON THESE PINS.
+#
+# SCOPE. All of the above is about pins that stay at 3.3-V LVTTL, which is
+# every bank except bank 2. The Error (169055) fit failure came from asking
+# for 16 mA at 3.3 V, where it is not an offered setting -- it was never a
+# statement about the device refusing 16 mA. On the 3.0-V LVTTL pins in bank 2,
+# 16 mA is offered, is assigned to CLK_SDRAM, and is what makes 171.8 MHz come
+# out of P4 at all. The two facts do not contradict each other.
 #
 # Timing closes at all three corners without touching any of this (+0.853 ns
 # at Slow 85 C after the phase was balanced). Moving DQ3/DQ8 to ordinary pads
 # would leave writes bounded by the dq_oe paths at +2.702; re-balancing the
 # phase afterwards (9 taps less, 6132 ps) puts both sides near +1.77, about
 # double. That is two vias in KiCad -- deferred, not dismissed.
+#
+# CAUTION: the +0.853 / +2.702 / +1.77 and the "9 taps less, 6132 ps" in the
+# paragraph above are 12x-ERA NUMBERS, derived when CLK_SDRAM was 85.9 MHz and
+# the write phase was 6548 ps. At 24x the phase is 7275 ps (70 taps, 450.00
+# deg, tap = 103.930 ps) and the whole write eye is half as wide. The
+# CONCLUSION still stands -- DQ3 and DQ8 are the two slow pads and moving them
+# is a layout fix worth doing -- but the tap arithmetic must be re-derived at
+# 24x before anyone acts on it. Do not copy those numbers forward.
+
+
+
+# pll171 = the 24x PLL (C0 CLK_SDRAM 450.00 deg, C1 CLKCPU 6x, C2 clk_sys,
+# C3 clk_cap 237.86 deg). pll85.qip above is the 12x fallback, kept on purpose
+# so reverting is a one-line change; it is not instantiated and gets pruned.
+set_global_assignment -name QIP_FILE rtl/pll171.qip
+
+# ===========================================================================
+# BANK 2: 3.0-V LVTTL.  22 pins.  See the header for why, and for why the
+# board still feeds this bank 3.3 V.
+#
+# VCCIO is per bank, so every pin in it must agree. The 22 below are the
+# empirical list from Error (169026), learned over two rounds because the
+# error names only the pins conflicting at that moment. The build is
+# self-checking: if the list is ever incomplete the Fitter says so and names
+# the rest. This list is confirmed complete -- the design compiles.
+#
+# ---------------------------------------------------------------------------
+# SSN NOTE -- the default drive at 3.0 V is 12 mA, NOT 8 mA
+# ---------------------------------------------------------------------------
+# The 21 non-clock pins below carry no CURRENT_STRENGTH_NEW assignment, so
+# they sit at the Pin Planner default for this standard, which is 12 mA. When
+# bank 2 moved from 3.3-V LVTTL to 3.0-V LVTTL those 21 pins therefore went
+# from 8 mA to 12 mA silently -- a 1.5x drive increase nobody asked for.
+#
+# Nominal drive now switching together in one bank:
+#     22 x 12 mA  =  264 mA
+# and about 10% above that in reality, because the buffers are 3.0-V
+# characterised and the rail is 3.3 V. Intel publishes per-bank limits on
+# 16 mA pin counts for exactly this reason.
+#
+# The address, control and DQ pins do NOT need 12 mA -- their requirement is
+# setup/hold at the SDRAM, not a 172 MHz toggle, and the write path passes with
+# the multicycle constraints. Turning the 21 non-clock pins down to 8 mA would
+# cut bank SSN by a third and give the clock a quieter ground reference, at
+# some cost in write margin. See EXPERIMENT 2 at the bottom of this file.
+# ===========================================================================
+
+# ---- the clock -----------------------------------------------------------
+# 12 mA, the Pin Planner default for this standard. MEASURED equal to 16 mA on
+# the pulse-width check and BETTER overall -- see the result note at the bottom
+# of this file. To go back to 16 mA, swap the commented line in.
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to CLK_SDRAM
+set_instance_assignment -name CURRENT_STRENGTH_NEW 12MA -to CLK_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "16MA" -to CLK_SDRAM
+
+# ---- address and bank select ---------------------------------------------
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to A1_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to A2_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to A4_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to A5_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to A9_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to A10_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to A11_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to BA0_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to BA1_SDRAM
+
+# ---- control strobes ------------------------------------------------------
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to CS_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to RAS_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to CAS_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to WE_SDRAM
+# ---- byte masks -----------------------------------------------------------
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to LDQM_SDRAM
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to UDQM_SDRAM
+
+# ---- the six data lines that live in bank 2 -------------------------------
+# Bidirectional, and the reason the data bus spans two I/O standards: DQ0-DQ7,
+# DQ14 and DQ15 are in other banks and stay at 3.3-V LVTTL.
+#
+# ENABLE_DIODE IS DELIBERATELY OFF, and the reason has CHANGED -- an earlier
+# version of this file left it off only because that build was a throwaway
+# measurement. It is off now because there is nothing to clamp: VCCIO on this
+# bank really is 3.3 V, the SDRAM drives 3.3 V, so the pins never see an
+# over-voltage. Turning the clamp on would add pad capacitance to the data
+# path that is already the binding one.
+#
+# IF ANYONE EVER MOVES BANK 2 TO A REAL 3.0 V RAIL, that reverses: DQ8-DQ13
+# then need ENABLE_DIODE ON, and the data bus becomes a genuine split-voltage
+# bus with two different edge rates on the critical path. Do not do it.
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ8
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ9
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ10
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ11
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ12
+set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ13
+
+
+# ===========================================================================
+# RESULT: 12 mA ON CLK_SDRAM -- MEASURED, AND IT IS THE BETTER CHOICE
+#
+# Built both ways at 24x. The prediction in the earlier version of this note was
+# WRONG: it modelled the required pulse width as scaling with drive current and
+# forecast +0.5 to +0.9 ns at 12 mA. The requirement does not move with current
+# at all.
+#
+#                              16 mA     12 mA     delta
+#   MPW slack, slow 85C        +1.376    +1.376     0.000   identical
+#   MPW slack, slow 0C         +1.376    +1.376     0.000
+#   MPW slack, fast            +1.820    +1.820     0.000
+#   CLK_SDRAM~output|o          2.882     3.003    +0.121   slower buffer
+#   read  DQ -> rdata          +5.900    +5.779    -0.121   pays for it
+#   write worst (dq_oe)        +0.617    +0.641    +0.024   gains from it
+#   fabric clk[2]              -3.810    -3.762    +0.048   placement noise
+#   thermal power             309.58    307.49    -2.09 mW
+#   Critical Warning 176584      gone      gone
+#
+# WHY 12 mA WINS. The weaker buffer puts the clock on the SDRAM pin 0.121 ns
+# later. That comes straight off the read margin and goes straight onto the
+# write margin -- and read has 5.78 ns spare while write has 0.64, so it moves
+# margin from where there is plenty to where it is tight. It also draws 2 mW
+# less, has a slower edge (less overshoot and ringing into an unterminated
+# trace, and the clock is the one signal where a non-monotonic edge through the
+# input threshold band can double-clock the SDRAM), and lowers bank SSN.
+#
+# BOARD NOTE: put a series termination footprint on CLK_SDRAM. Roughly 20 ohm
+# for a 12 mA driver into a 50-60 ohm microstrip, 22-33 ohm for 16 mA. The
+# value is a part swap, and drive strength is a bitstream setting, so neither
+# locks anything in at fab time.
+#
+# ---------------------------------------------------------------------------
+# EXPERIMENT 2 -- turn the 21 non-clock bank 2 pins DOWN to 8 mA
+#
+# Separate build, after Experiment 1 has settled. Cuts bank SSN by a third.
+# Watch the write path (dq_out -> DQ) and the address/control setup at the
+# SDRAM, not the clock. Uncomment as a group or not at all.
+#
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to A1_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to A2_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to A4_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to A5_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to A9_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to A10_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to A11_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to BA0_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to BA1_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to CS_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to RAS_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to CAS_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to WE_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to LDQM_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to UDQM_SDRAM
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to DQ8
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to DQ9
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to DQ10
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to DQ11
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to DQ12
+# set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to DQ13
+#
+# ---------------------------------------------------------------------------
+# A12_SDRAM (PIN_R4) IS SPARE ON THE PART NOW IN THE BOM
+#
+# The IS42S16800J-5 is 128 Mb (8M x 16, 4 banks) with 12 row bits, A0-A11.
+# ROW_BITS in sdram_ctrl.v is 12 to match, so A12 is unused and its pin and
+# FAST_OUTPUT_REGISTER assignments above are harmless no-ops -- Quartus will
+# warn that the signal does not exist. Keep it ROUTED on the board anyway so a
+# 256 Mb part can drop in; just do not expect it to toggle.
+# ===========================================================================
+
+#------------------------------------------------------------------
+# PLACEMENT SEED
+#
+# Found by sweep_seed.sh over seeds 1..16.
+# Slow 1200mV 85C worst setup slack: 0.121 ns
+#
+# The clk_sys critical path is ~72% routing on a die at 1%
+# interconnect usage, so placement choice is worth more than
+# another level of logic. Re-sweep after any change that moves
+# the critical path -- a seed is specific to a netlist, and
+# deleting sdram_bist.v will invalidate this one.
+#------------------------------------------------------------------
+set_global_assignment -name SEED 15
 
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
-

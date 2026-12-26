@@ -81,7 +81,12 @@ if {[get_collection_size $pll_c0] == 1} {
 #   -7   6.0     5.4
 #
 # If CAS_LAT in sdram_ctrl.v ever changes, change this with it.
-set sd_tAC 6.0  ;# clock to output valid, MAX, AT CL=2
+# IS42S16800J-5 at CL=3. WAS 6.0, which is the Alliance AS4C16M16SA-6 figure
+# AT CL=2 -- tAC is per CAS latency, and both the part and the latency changed.
+# The ISSI -5 is 4.8 ns at CL3 (5.4 at -6/-7), so this is 1.2 ns of free margin
+# on every read path relative to the 12x build, and getting it wrong would
+# flatter or penalise every read result in the report.
+set sd_tAC 4.8  ;# clock to output valid, MAX, AT CL=3
 set sd_tOH 2.5  ;# output data hold, MIN
 set sd_tSU 1.5  ;# address/command/data setup, MIN  (tIS)
 set sd_tH  0.8  ;# address/command/data hold, MIN   (tIH)
@@ -112,6 +117,39 @@ if {$sdram_constrained} {
     set_input_delay  -clock CLK_SDRAM_out -min  $sd_tOH $sdram_dq
 
     # The clock pin itself is the reference, not a datapath.
+    # -----------------------------------------------------------------
+    # MULTICYCLE PATHS -- required at 24x, harmless at 12x.
+    #
+    # Both SDRAM I/O paths span more than one clk_sys period once the period
+    # is 5.820 ns, and without saying so the Timing Analyzer checks them
+    # against the nearest edge and reports failures that are not real.
+    #
+    # READ, -setup 3. The round trip is clock-to-pin 5.156 + tAC + pad-to-
+    # register 1.708 = 12.9 ns, i.e. 2.21 periods, so the capture is three
+    # edges away. Measured -8.638 without this; +3.002 with it.
+    #
+    # WRITE, -setup 2. c0 sits at 450 deg, which derive_pll_clocks normalises
+    # to 90 deg because a repeating clock carries no "which period" marker.
+    # Quartus then picks the capture edge 1.455 ns after launch, when the one
+    # that physically samples the command is 7.275 ns after it. The data needs
+    # 5.428 ns to reach the pin, so it is the second edge that matters, not the
+    # first. Measured -4.828 without this; +0.992 with it.
+    #
+    # The -hold values are (setup - 1), which is what keeps a latency shift
+    # from inventing a hold violation. Hold was already positive everywhere
+    # (0.343 / 0.306 / 0.144) and must stay that way -- check it after adding
+    # these, because a wrong hold multiplier here fails in hardware and not in
+    # the report.
+    #
+    # THESE MUST AGREE WITH THE FSM. sdram_ctrl's RD_PIPE parameter is the
+    # same fact expressed in the controller: the read data is not back for
+    # about 5.5 periods. Change one and you must change the other.
+    # -----------------------------------------------------------------
+    set_multicycle_path -setup 3 -from $sdram_dq -to [get_registers {sdram_ctrl:u_sdram|rdata[*]}]
+    set_multicycle_path -hold  2 -from $sdram_dq -to [get_registers {sdram_ctrl:u_sdram|rdata[*]}]
+    set_multicycle_path -setup 2 -to $sdram_out
+    set_multicycle_path -hold  1 -to $sdram_out
+
     set_false_path -to [get_ports {CLK_SDRAM}]
 }
 
@@ -142,3 +180,28 @@ set_false_path -to [get_ports {SD_CS}]
 # not before -- a guessed constraint is worse than none, because it reports
 # green.
 set_false_path -to [get_ports {CLKCPU}]
+
+# ---------------------------------------------------------------------------
+# BIST SCAFFOLDING ONLY -- DELETE THIS BLOCK WITH sdram_bist.v
+#
+# rdata is captured on clk[3] (240 deg) and compared against the expected
+# pattern in the BIST on clk[2]. The default relationship between those two is
+# 1.940 ns, which is not enough for a 16-bit compare:
+#     rdata[3]  -> sdram_bist:u_bist|failed   -2.038
+#     rdata[12] -> sdram_bist:u_bist|failed   -1.829
+#
+# Two cycles is PHYSICALLY TRUE, not a fudge: rdata holds its captured value
+# from the S_RD_DONE edge through S_ACK_WAIT until the next read's capture,
+# which is many cycles away. The BIST comparator has all of that time.
+#
+# This constrains the test harness, not the design. When sdram_bist.v goes,
+# these two lines go with it -- nothing in the real datapath needs them.
+if {$sdram_constrained} {
+    set bist_fail [get_registers {sdram_bist:u_bist|failed}]
+    if {[get_collection_size $bist_fail] > 0} {
+        set_multicycle_path -setup 2 \
+            -from [get_registers {sdram_ctrl:u_sdram|rdata[*]}] -to $bist_fail
+        set_multicycle_path -hold  1 \
+            -from [get_registers {sdram_ctrl:u_sdram|rdata[*]}] -to $bist_fail
+    }
+}

@@ -91,12 +91,21 @@ module tb_sdram_sf2000;
     wire [15:0] dq;
     wire        sclk, scke, scs, sras, scas, swe;
 
+    // The 12x / CL2 Alliance -6 configuration. These USED to be the module's
+    // defaults; the defaults are now the 24x / CL3 ISSI J-5 set, so they have
+    // to be passed explicitly here or this regression would quietly run a CL3
+    // controller against the CL2 model below and prove nothing.
     sdram_ctrl #(
         .CLK_HZ    (CLK_HZ),
         .ROW_BITS  (ROW_BITS),
+        .CAS_LAT   (2),
+        .RD_PIPE   (0),   // 12x: the whole round trip fits inside one period
+        .T_RCD     (2),  .T_RP (2),  .T_RAS (5),  .T_RFC (6),
+        .T_REFI    (640),
         .T_INIT_US (1)            // shorten the 100 us power-up for sim only
     ) dut (
-        .clk(clk), .reset(reset),
+        // ~clk reproduces the old `always @(negedge clk)` capture exactly.
+        .clk(clk), .clk_cap(~clk), .reset(reset),
         .req(req), .we(we), .wr_valid(wr_valid), .addr(addr),
         .wdata(wdata), .byte_en(byte_en),
         .ack(ack), .ack_early(ack_early),

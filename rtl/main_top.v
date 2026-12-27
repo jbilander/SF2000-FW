@@ -130,7 +130,6 @@ module main_top (
     output wire A9_SDRAM,     // T3
     output wire A10_SDRAM,    // K8   also CLK1n -- output here, not a clock in
     output wire A11_SDRAM,    // R3
-    output wire A12_SDRAM,    // R4   no-connect on the 128 Mbit part
     output wire BA0_SDRAM,    // M2
     output wire BA1_SDRAM,    // L3
     output wire CS_SDRAM,     // M4
@@ -246,7 +245,7 @@ module main_top (
         .rdata_live (),
         .ready      (sd_ready),
 
-        .sdram_a    ({A12_SDRAM, A11_SDRAM, A10_SDRAM, A9_SDRAM, A8_SDRAM,
+        .sdram_a    ({sdram_a12_nc, A11_SDRAM, A10_SDRAM, A9_SDRAM, A8_SDRAM,
                       A7_SDRAM,  A6_SDRAM,  A5_SDRAM,  A4_SDRAM, A3_SDRAM,
                       A2_SDRAM,  A1_SDRAM,  A0_SDRAM}),
         .sdram_ba   ({BA1_SDRAM, BA0_SDRAM}),
@@ -343,7 +342,11 @@ module main_top (
     // reference below exists only to keep Verilator's lint quiet.
     //
     // verilator lint_off UNUSED
-    wire _unused = &{1'b0, bist_running, bist_fail_addr, bist_fail_got,
+    // A12 is not routed: the 128 Mb part has 12 row bits and a 68000 cannot
+    // address a larger one. sdram_a[12] therefore goes nowhere.
+    wire sdram_a12_nc;
+
+    wire _unused = &{1'b0, sdram_a12_nc, bist_running, bist_fail_addr, bist_fail_got,
                      bist_fail_want, phase, phase_zero, c7m_rise};
     // verilator lint_on UNUSED
 

@@ -197,7 +197,7 @@ set_location_assignment PIN_E17 -to BR_CPU_3V3
 set_location_assignment PIN_K11 -to CDAC_3V3
 set_location_assignment PIN_L8 -to CLK7M_3V3
 set_location_assignment PIN_D17 -to DTACK_CPU_3V3
-set_location_assignment PIN_T6 -to DTACK_MB_3V3
+set_location_assignment PIN_U6 -to DTACK_MB_3V3
 set_location_assignment PIN_L17 -to E_3V3
 set_location_assignment PIN_M17 -to FC0_3V3
 set_location_assignment PIN_M18 -to FC1_3V3
@@ -226,7 +226,6 @@ set_location_assignment PIN_P6 -to OE_D_LOW
 set_location_assignment PIN_N7 -to A0_SDRAM
 set_location_assignment PIN_K8 -to A10_SDRAM
 set_location_assignment PIN_R3 -to A11_SDRAM
-set_location_assignment PIN_R4 -to A12_SDRAM
 set_location_assignment PIN_M7 -to A1_SDRAM
 set_location_assignment PIN_L7 -to A2_SDRAM
 set_location_assignment PIN_N8 -to A3_SDRAM
@@ -250,12 +249,12 @@ set_location_assignment PIN_U2 -to DQ13
 set_location_assignment PIN_V2 -to DQ14
 set_location_assignment PIN_U3 -to DQ15
 set_location_assignment PIN_V4 -to DQ2
-set_location_assignment PIN_U6 -to DQ3
+set_location_assignment PIN_T6 -to DQ3
 set_location_assignment PIN_V5 -to DQ4
 set_location_assignment PIN_U7 -to DQ5
 set_location_assignment PIN_V6 -to DQ6
 set_location_assignment PIN_V7 -to DQ7
-set_location_assignment PIN_R1 -to DQ8
+set_location_assignment PIN_R4 -to DQ8
 set_location_assignment PIN_R2 -to DQ9
 set_location_assignment PIN_N1 -to LDQM_SDRAM
 set_location_assignment PIN_M1 -to RAS_SDRAM
@@ -332,7 +331,6 @@ set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A8_SDRAM
 set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A9_SDRAM
 set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A10_SDRAM
 set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A11_SDRAM
-set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to A12_SDRAM
 set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to BA0_SDRAM
 set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to BA1_SDRAM
 set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to CS_SDRAM
@@ -391,10 +389,20 @@ set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ13
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ14
 set_instance_assignment -name FAST_INPUT_REGISTER ON -to DQ15
 
-# DQ3 (U6) and DQ8 (R1) are the slowest two write paths on the part, and they
+# DQ3 AND DQ8 HAVE BEEN MOVED OFF THE VREF PADS -- see the block at the end of
+# this file. DQ3 U6 -> T6, DQ8 R1 -> R4. What follows is the measurement that
+# justified the board change; the pin names are the OLD ones.
+#
+# DQ3 (U6) and DQ8 (R1) were the slowest two write paths on the part, and they
 # are the ONLY two of the sixteen DQ balls that are also bank VREF pins --
-# VREFB3N0 and VREFB2N0. At Slow 85 C they come in at +0.911 and +0.953 with a
+# VREFB3N0 and VREFB2N0. At Slow 85 C they came in at +1.002 and +1.553 with a
 # 1.79 ns gap to every other write path.
+#
+# INTEL DOCUMENTS THIS. The MAX 10 datasheet, pin capacitance section, note 11:
+# "When VREF pin is used as regular input or output, Fmax performance is
+# reduced due to higher pin capacitance." An earlier version of this comment
+# offered pad capacitance as a hypothesis. It is a specified characteristic of
+# the part, so moving the two pins is the documented remedy, not a guess.
 #
 # IT IS THE PAD, NOT THE PACKING. An earlier version of this comment called it
 # a register packing refusal. The full path report disproves that: dq_out[3]
@@ -537,7 +545,6 @@ set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to UDQM_SDRAM
 # IF ANYONE EVER MOVES BANK 2 TO A REAL 3.0 V RAIL, that reverses: DQ8-DQ13
 # then need ENABLE_DIODE ON, and the data bus becomes a genuine split-voltage
 # bus with two different edge rates on the critical path. Do not do it.
-set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ8
 set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ9
 set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ10
 set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ11
@@ -607,20 +614,43 @@ set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ13
 # set_instance_assignment -name CURRENT_STRENGTH_NEW "8MA" -to DQ13
 #
 # ---------------------------------------------------------------------------
-# A12_SDRAM (PIN_R4) IS SPARE ON THE PART NOW IN THE BOM
+# A12_SDRAM IS GONE, AND R4 NOW CARRIES DQ8
 #
-# The IS42S16800J-5 is 128 Mb (8M x 16, 4 banks) with 12 row bits, A0-A11.
-# ROW_BITS in sdram_ctrl.v is 12 to match, so A12 is unused and its pin and
-# FAST_OUTPUT_REGISTER assignments above are harmless no-ops -- Quartus will
-# warn that the signal does not exist. Keep it ROUTED on the board anyway so a
-# 256 Mb part can drop in; just do not expect it to toggle.
+# The IS42S16800J-5 is 128 Mb (8M x 16, 4 banks) with 12 row bits, A0-A11, so
+# A12 was already a no-op. Earlier versions of this file said to keep it routed
+# for a 256 Mb drop-in. That option does not exist on this machine:
+#
+#   MC68SEC000 address bus          24 bits  =  16 MB addressable, total
+#   IS42S16800J   8M x 16           16 MB    =  the whole of it, already
+#   a 256 Mb part 16M x 16          32 MB    =  half of it unreachable
+#
+# and on Zorro II the autoconfig window tops out at 8 MB ($200000-$9FFFFF)
+# anyway. A12 is not a hedge being given up, it is dead silicon on a 68000.
+#
+# So R4 is reused for DQ8, which moves it off VREFB2N0. NOTE THE BANK CHANGE:
+# R1 is in bank 2 (3.0-V LVTTL), R4 is in bank 3 (3.3-V LVTTL). VCCIO is per
+# bank, so DQ8 cannot keep a 3.0-V LVTTL assignment in bank 3 -- the fit errors
+# out. Its IO_STANDARD line has been removed so it inherits bank 3's 3.3-V
+# LVTTL. Measured cost of that standard change on write data delay: 10 ps.
+#
+# Side effect, in the right direction: bank 2 goes from 22 to 21 pins at 12 mA,
+# so its simultaneous-switching total drops 264 mA -> 252 mA.
+#
+# DQ3 U6 -> T6 is a straight swap with DTACK_MB_3V3 and stays inside bank 3, so
+# no standard change there. DTACK_MB_3V3 is a reserved assignment with no
+# signal behind it yet (Warning 15706), and when the bus interface lands it
+# runs at 7 MHz, where 1.79 ns of pad capacitance is 1.3% of a 139.68 ns
+# period. The slow signal gets the slow pad. That is the whole trade.
+#
+# RE-SWEEP THE SEED AFTER THIS. Moving pins moves placement, and the seed in
+# this file belongs to the netlist it was found on.
 # ===========================================================================
 
 #------------------------------------------------------------------
 # PLACEMENT SEED
 #
 # Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: 0.121 ns
+# Slow 1200mV 85C worst setup slack: 0.025 ns
 #
 # The clk_sys critical path is ~72% routing on a die at 1%
 # interconnect usage, so placement choice is worth more than
@@ -628,6 +658,6 @@ set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ13
 # the critical path -- a seed is specific to a netlist, and
 # deleting sdram_bist.v will invalidate this one.
 #------------------------------------------------------------------
-set_global_assignment -name SEED 15
+set_global_assignment -name SEED 4
 
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top

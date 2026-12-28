@@ -103,3 +103,4 @@ c5_pin_model_dump.txt
 # counts are the figure that cannot be misread.
 main_top.qsf.preseed
 main_top.qsf.bestseed
+.measure_modules/

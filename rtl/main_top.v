@@ -177,6 +177,26 @@ module main_top (
     input  wire RW_3V3,       // C18
     input  wire JP2,          // R10  closed (low) = generate E; 10k to 3V3 (R26)
 
+    // Local 3V3 data bus. THREE things can drive this net: U7's B side, U10
+    // (our own 68SEC000) and us. bus_buffers below is what keeps that from
+    // being a fight -- see its header.
+    inout  wire D0_3V3,        // C15
+    inout  wire D1_3V3,        // C16
+    inout  wire D2_3V3,        // D14
+    inout  wire D3_3V3,        // E14
+    inout  wire D4_3V3,        // E15
+    inout  wire D5_3V3,        // E16
+    inout  wire D6_3V3,        // F16
+    inout  wire D7_3V3,        // F15
+    inout  wire D8_3V3,        // G15
+    inout  wire D9_3V3,        // G16
+    inout  wire D10_3V3,       // H16
+    inout  wire D11_3V3,       // H15
+    inout  wire D12_3V3,       // J15
+    inout  wire D13_3V3,       // K15
+    inout  wire D14_3V3,       // K16
+    inout  wire D15_3V3,       // L16
+
     // The only thing a human can see ---------------------------------------
     output wire SD_CS         // A4   through U12 to the LED on J9
 );
@@ -354,7 +374,7 @@ module main_top (
         .as_cpu_q    (sy_as_cpu[1]),
         .vpa_q       (sy_vpa[1]),
         .rw_n        (RW_3V3),
-        .d_in        (16'h0000),        // TODO step 3: real D[15:0], see above
+        .d_in        (d_bus_in),
         .as_release  (m68_as_release),
         .ack         (m68_ack),
         .drive_d     (m68_drive_d),
@@ -365,6 +385,72 @@ module main_top (
 
     assign E_3V3   = e_oe      ? e_out     : 1'bz;
     assign VMA_3V3 = vma_n_oe  ? vma_n_out : 1'bz;
+
+    // -----------------------------------------------------------------------
+    // U7 handoff
+    //
+    // Requests, and why each is what it is:
+    //
+    //   want_fpga   the 6800 replay. m6800 captured the CIA word on E's
+    //               falling edge and now has to present it to our CPU, which
+    //               means U7 must be OFF and we drive the local bus.
+    //
+    //   want_read   a 6800 READ before the replay: the Amiga's data has to
+    //               reach m6800's d_in, so A->B with U7 on.
+    //
+    //   want_write  a 6800 WRITE. Our CPU sources the data and it has to get
+    //               OUT to the CIA, so B->A. This is the one I had backwards
+    //               at first: a write is not "read with the FPGA quiet", it
+    //               is the opposite direction through U7.
+    //
+    // rw_n is used live rather than latched, matching what m6800 does with it
+    // in VP_ACK. If it ever did glitch mid-cycle the handoff would bounce
+    // through S_OFF and lose a cycle, which is a hang, not contention.
+    // -----------------------------------------------------------------------
+    wire [15:0] d_bus_in = {D15_3V3, D14_3V3, D13_3V3, D12_3V3,
+                            D11_3V3, D10_3V3, D9_3V3,  D8_3V3,
+                            D7_3V3,  D6_3V3,  D5_3V3,  D4_3V3,
+                            D3_3V3,  D2_3V3,  D1_3V3,  D0_3V3};
+
+    wire buf_read  = m68_busy &&  RW_3V3 && !m68_drive_d;
+    wire buf_write = m68_busy && !RW_3V3;
+    wire fpga_drive_ok, buf_busy;
+
+    bus_buffers #(.DEAD(3)) u_buf (
+        .clk           (clk_sys),
+        .want_read     (buf_read),
+        .want_write    (buf_write),
+        .want_fpga     (m68_drive_d),
+        .oe_d_high     (OE_D_HIGH),
+        .oe_d_low      (OE_D_LOW),
+        .data_dir      (DATA_DIR),
+        .fpga_drive_ok (fpga_drive_ok),
+        .busy          (buf_busy)
+    );
+
+    // The ONLY place the FPGA drives the local data bus. fpga_drive_ok is not
+    // belt-and-braces: m6800 raises drive_d the instant it enters VP_ACK,
+    // which is several cycles before U7 has actually let go, so without this
+    // AND the two would overlap.
+    wire        drive_d_now = fpga_drive_ok & m68_drive_d;
+    wire [15:0] d_bus_out   = m68_data;
+
+    assign D0_3V3  = drive_d_now ? d_bus_out[0]  : 1'bz;
+    assign D1_3V3  = drive_d_now ? d_bus_out[1]  : 1'bz;
+    assign D2_3V3  = drive_d_now ? d_bus_out[2]  : 1'bz;
+    assign D3_3V3  = drive_d_now ? d_bus_out[3]  : 1'bz;
+    assign D4_3V3  = drive_d_now ? d_bus_out[4]  : 1'bz;
+    assign D5_3V3  = drive_d_now ? d_bus_out[5]  : 1'bz;
+    assign D6_3V3  = drive_d_now ? d_bus_out[6]  : 1'bz;
+    assign D7_3V3  = drive_d_now ? d_bus_out[7]  : 1'bz;
+    assign D8_3V3  = drive_d_now ? d_bus_out[8]  : 1'bz;
+    assign D9_3V3  = drive_d_now ? d_bus_out[9]  : 1'bz;
+    assign D10_3V3 = drive_d_now ? d_bus_out[10] : 1'bz;
+    assign D11_3V3 = drive_d_now ? d_bus_out[11] : 1'bz;
+    assign D12_3V3 = drive_d_now ? d_bus_out[12] : 1'bz;
+    assign D13_3V3 = drive_d_now ? d_bus_out[13] : 1'bz;
+    assign D14_3V3 = drive_d_now ? d_bus_out[14] : 1'bz;
+    assign D15_3V3 = drive_d_now ? d_bus_out[15] : 1'bz;
 
     // -----------------------------------------------------------------------
     // SDRAM
@@ -458,9 +544,7 @@ module main_top (
     // Safe idle
     // -----------------------------------------------------------------------
     assign OE_ABUS   = 1'b1;   // FET switches open
-    assign OE_D_HIGH = 1'b1;   // transceiver high byte in high-Z
-    assign OE_D_LOW  = 1'b1;   // transceiver low byte in high-Z
-    assign DATA_DIR  = 1'b1;   // A -> B, pointing away from the Amiga bus
+    // OE_D_HIGH / OE_D_LOW / DATA_DIR are driven by bus_buffers now.
 
     assign CP_BUF_OE = 1'b1;   // both clockport transceivers in high-Z
     assign CP_D_DIR  = 1'b0;   // B -> A, FPGA off the header's data bus
@@ -508,9 +592,16 @@ module main_top (
     // bus interface lands, so it is parked here -- milestone 3 step 3.
     wire _unused = &{1'b0, sdram_a12_nc, bist_running, bist_fail_addr, bist_fail_got,
                      bist_fail_want, phase, phase_zero,
+    //
+    // m68_ack IS STILL PARKED, and it must be gated when it is unparked:
+    // m6800 raises ack in the same cycle as drive_d, which is BEFORE
+    // fpga_drive_ok. Forwarding it as-is would tell our CPU the data is ready
+    // while U7 still owns the bus. Gate DTACK on fpga_drive_ok, not merely on
+    // !buf_busy. m68_as_release likewise waits for AS_MB, which is behind
+    // OE_ABUS -- still tied high, so no 6800 cycle reaches real hardware yet.
                      dma_active, dma_capable, took_bus, running,
                      arb_sane, relayed, master_took, cpu_present,
-                     m68_as_release, m68_ack, m68_drive_d, m68_data, m68_busy};
+                     m68_as_release, m68_ack, buf_busy};
     // verilator lint_on UNUSED
 
 endmodule

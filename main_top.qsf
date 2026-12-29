@@ -99,6 +99,7 @@
 
 set_global_assignment -name FAMILY "MAX 10 FPGA"
 set_global_assignment -name DEVICE 10M04SCU324C8G
+set_global_assignment -name DEVICE_MIGRATION_LIST "10M04SCU324C8G,10M02SCU324C8G"
 set_global_assignment -name TOP_LEVEL_ENTITY main_top
 set_global_assignment -name ORIGINAL_QUARTUS_VERSION 23.1STD.1
 set_global_assignment -name PROJECT_CREATION_TIME_DATE "11:37:13  DECEMBER 24, 2026"

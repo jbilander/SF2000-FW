@@ -169,6 +169,14 @@ module main_top (
     inout  wire BG_3V3,       // U12
     inout  wire BOSS_3V3,     // V11  47k pulldown R30 on the +5V side
 
+    // 6800 synchronous bus ---------------------------------------------------
+    inout  wire E_3V3,        // L17  driven ONLY with an empty socket
+    inout  wire VMA_3V3,      // U13  open collector, released when not owning
+    input  wire VPA_3V3,      // V13  Gary answers a 6800 cycle with this
+    input  wire AS_CPU_3V3,   // K17  our own 68SEC000's /AS
+    input  wire RW_3V3,       // C18
+    input  wire JP2,          // R10  closed (low) = generate E; 10k to 3V3 (R26)
+
     // The only thing a human can see ---------------------------------------
     output wire SD_CS         // A4   through U12 to the LED on J9
 );
@@ -267,11 +275,7 @@ module main_top (
         .bgack_q       (sy_bgack[1]),
         .bg68_q        (sy_bg68[1]),
         .boss_n_in     (BOSS_3V3),
-        // TODO milestone 3 step 2: drive this from m6800 once there is an E
-        // source. It gates leaving ST_RESET, so tying it high releases reset
-        // without waiting for E -- harmless while nothing consumes E, wrong
-        // as soon as the 6800 cycles are real.
-        .e_ready       (1'b1),
+        .e_ready       (e_ready),
         .bus_owned     (bus_owned),
         .dma_active    (dma_active),
         .dma_capable   (dma_capable),
@@ -300,6 +304,67 @@ module main_top (
     assign BR_3V3   = br_n_oe    ? br_n_out    : 1'bz;
     assign BG_3V3   = bg_n_oe    ? bg_n_out    : 1'bz;
     assign BOSS_3V3 = boss_n_oe  ? boss_n_out  : 1'bz;
+
+    // -----------------------------------------------------------------------
+    // 6800 cycles and the E clock
+    //
+    // The 68SEC000 has no E, VMA or VPA pins, so this block runs the whole
+    // synchronous cycle when Gary answers with VPA. It is wired in two halves:
+    //
+    //   NOW   E generation / phase lock / e_ready / VMA. e_ready replaces the
+    //         1'b1 that bus_arbiter was given in step 1, so the arbiter now
+    //         really does hold the CPU in reset until an E source exists.
+    //         vma_n_oe is bus_owned, which discharges one of the three things
+    //         bus_arbiter's header says main_top owes it.
+    //
+    //   STEP 3  cia_data / data / drive_d / ack / as_release. All of those need
+    //         D[15:0], and the FPGA cannot see the data bus at all while U7 is
+    //         in high-Z -- OE_D_HIGH and OE_D_LOW are still tied high below.
+    //         d_in is 16'h0000 until the transceiver is under control; it
+    //         captures zeros rather than garbage, and nothing reads the result
+    //         because drive_d is parked. Wire d_in to the real bus and unpark
+    //         the four outputs in the same change that takes over U7.
+    //
+    // E IS NOT DRIVEN ON JP2 ALONE. The module listens for ~144 us first and
+    // only drives if nothing else is toggling E, because a socketed 68000 keeps
+    // its E free-running even while arbitrated off the bus and even in reset.
+    // JP2 open reads high through R26 (10k to 3V3), so no internal pull-up is
+    // needed -- and MAX 10 could not supply a pull-down here anyway.
+    // -----------------------------------------------------------------------
+    reg [1:0] sy_as_cpu = 2'b11, sy_vpa = 2'b11;
+    always @(posedge clk_sys) begin
+        sy_as_cpu <= {sy_as_cpu[0], AS_CPU_3V3};
+        sy_vpa    <= {sy_vpa[0],    VPA_3V3};
+    end
+
+    wire        e_out, e_oe, vma_n_out, vma_n_oe, e_ready;
+    wire        m68_as_release, m68_ack, m68_drive_d, m68_busy;
+    wire [15:0] m68_data;
+
+    m6800 u_m6800 (
+        .clk         (clk_sys),
+        .bus_owned   (bus_owned),
+        .jp2_gen_e   (~JP2),            // closed = low = generate
+        .e_in        (E_3V3),
+        .e_out       (e_out),
+        .e_oe        (e_oe),
+        .vma_n_out   (vma_n_out),
+        .vma_n_oe    (vma_n_oe),
+        .as_cpu_n    (AS_CPU_3V3),      // live, for the cycle-exit path
+        .as_cpu_q    (sy_as_cpu[1]),
+        .vpa_q       (sy_vpa[1]),
+        .rw_n        (RW_3V3),
+        .d_in        (16'h0000),        // TODO step 3: real D[15:0], see above
+        .as_release  (m68_as_release),
+        .ack         (m68_ack),
+        .drive_d     (m68_drive_d),
+        .data        (m68_data),
+        .e_ready     (e_ready),
+        .busy        (m68_busy)
+    );
+
+    assign E_3V3   = e_oe      ? e_out     : 1'bz;
+    assign VMA_3V3 = vma_n_oe  ? vma_n_out : 1'bz;
 
     // -----------------------------------------------------------------------
     // SDRAM
@@ -443,8 +508,9 @@ module main_top (
     // bus interface lands, so it is parked here -- milestone 3 step 3.
     wire _unused = &{1'b0, sdram_a12_nc, bist_running, bist_fail_addr, bist_fail_got,
                      bist_fail_want, phase, phase_zero,
-                     bus_owned, dma_active, dma_capable, took_bus, running,
-                     arb_sane, relayed, master_took, cpu_present};
+                     dma_active, dma_capable, took_bus, running,
+                     arb_sane, relayed, master_took, cpu_present,
+                     m68_as_release, m68_ack, m68_drive_d, m68_data, m68_busy};
     // verilator lint_on UNUSED
 
 endmodule

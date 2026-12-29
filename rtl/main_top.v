@@ -157,6 +157,18 @@ module main_top (
     inout  wire DQ14,         // V2
     inout  wire DQ15,         // U3
 
+    // Bus arbitration and system control -----------------------------------
+    // The five inouts are open collector on the Amiga: the FPGA only ever
+    // pulls them low, and releases to let the pull-up win.
+    input  wire BGACK_3V3,    // V12  a Zorro master has the bus
+    input  wire BG_CPU_3V3,   // D18  /BG back from our own 68SEC000
+    output wire BR_CPU_3V3,   // E17  /BR out to our own 68SEC000
+    inout  wire RST_3V3,      // F18  one net, shared by BOTH CPUs
+    inout  wire HLT_3V3,      // E18
+    inout  wire BR_3V3,       // T8
+    inout  wire BG_3V3,       // U12
+    inout  wire BOSS_3V3,     // V11  47k pulldown R30 on the +5V side
+
     // The only thing a human can see ---------------------------------------
     output wire SD_CS         // A4   through U12 to the LED on J9
 );
@@ -209,6 +221,85 @@ module main_top (
         else             rst_sr <= {rst_sr[2:0], 1'b0};
     end
     wire sys_reset = rst_sr[3];
+
+    // -----------------------------------------------------------------------
+    // Bus arbitration
+    //
+    // CLOCKING. bus_arbiter's timers are counted in 7.159 MHz ticks, not in
+    // clk cycles -- T_SETTLE/T_ARB_TO/T_RESET are 10/20/150 ms at 7 MHz and
+    // its cnt is 22 bits. Re-scaling them for 171.818 MHz would need 25 bits.
+    // So it runs on clk_sys and steps on c7m_rise instead, which keeps the
+    // whole design in one clock domain: nothing to analyse between the
+    // arbiter and the rest, and no synchroniser needed on bus_owned.
+    //
+    // SYNCHRONISERS. The module takes its bus inputs already synchronised --
+    // that is what the _q suffix on its ports means -- so the two stages live
+    // here. They run at full clk_sys rate and the arbiter samples them on the
+    // tick, which settles them far sooner than a 7 MHz synchroniser would.
+    //
+    // BOSS is deliberately NOT synchronised: it is a static machine-type
+    // strap, read once after the settle delay. A B2000 has a 4k7 pull-up on
+    // it; R30 on the +5V side pulls it low on an A500, where edge pin 20 is
+    // N.C. The MAX 10 has no internal pull-down, which is why R30 exists --
+    // see the rev 3A README.
+    // -----------------------------------------------------------------------
+    reg [1:0] sy_reset = 2'b00, sy_bg = 2'b11, sy_br = 2'b11;
+    reg [1:0] sy_bgack = 2'b11, sy_bg68 = 2'b11;
+    always @(posedge clk_sys) begin
+        sy_reset <= {sy_reset[0], RST_3V3};
+        sy_bg    <= {sy_bg[0],    BG_3V3};
+        sy_br    <= {sy_br[0],    BR_3V3};
+        sy_bgack <= {sy_bgack[0], BGACK_3V3};
+        sy_bg68  <= {sy_bg68[0],  BG_CPU_3V3};
+    end
+
+    wire bus_owned, dma_active, dma_capable, took_bus, running, arb_sane;
+    wire relayed, master_took, cpu_present;
+    wire reset_n_out, reset_n_oe, hlt_n_out, hlt_n_oe;
+    wire br_n_out, br_n_oe, bg_n_out, bg_n_oe, boss_n_out, boss_n_oe;
+
+    bus_arbiter u_arb (
+        .clk           (clk_sys),
+        .tick          (c7m_rise),
+        .reset_q       (sy_reset[1]),
+        .bg_q          (sy_bg[1]),
+        .br_q          (sy_br[1]),
+        .bgack_q       (sy_bgack[1]),
+        .bg68_q        (sy_bg68[1]),
+        .boss_n_in     (BOSS_3V3),
+        // TODO milestone 3 step 2: drive this from m6800 once there is an E
+        // source. It gates leaving ST_RESET, so tying it high releases reset
+        // without waiting for E -- harmless while nothing consumes E, wrong
+        // as soon as the 6800 cycles are real.
+        .e_ready       (1'b1),
+        .bus_owned     (bus_owned),
+        .dma_active    (dma_active),
+        .dma_capable   (dma_capable),
+        .took_bus      (took_bus),
+        .running       (running),
+        .sane          (arb_sane),
+        .relayed       (relayed),
+        .master_took   (master_took),
+        .cpu_present   (cpu_present),
+        .reset_n_out   (reset_n_out),
+        .reset_n_oe    (reset_n_oe),
+        .hlt_n_out     (hlt_n_out),
+        .hlt_n_oe      (hlt_n_oe),
+        .br_n_out      (br_n_out),
+        .br_n_oe       (br_n_oe),
+        .bg_n_out      (bg_n_out),
+        .bg_n_oe       (bg_n_oe),
+        .boss_n_out    (boss_n_out),
+        .boss_n_oe     (boss_n_oe),
+        .br_68sec000_n (BR_CPU_3V3)
+    );
+
+    // Open collector: drive low or release, never drive high.
+    assign RST_3V3  = reset_n_oe ? reset_n_out : 1'bz;
+    assign HLT_3V3  = hlt_n_oe   ? hlt_n_out   : 1'bz;
+    assign BR_3V3   = br_n_oe    ? br_n_out    : 1'bz;
+    assign BG_3V3   = bg_n_oe    ? bg_n_out    : 1'bz;
+    assign BOSS_3V3 = boss_n_oe  ? boss_n_out  : 1'bz;
 
     // -----------------------------------------------------------------------
     // SDRAM
@@ -346,8 +437,14 @@ module main_top (
     // address a larger one. sdram_a[12] therefore goes nowhere.
     wire sdram_a12_nc;
 
+    // bus_arbiter's status outputs have no consumer yet. bus_owned is the one
+    // that matters: its header says main_top must gate DTACK forwarding on it
+    // and tri-state AS_MB and VMA when it drops. None of those exist until the
+    // bus interface lands, so it is parked here -- milestone 3 step 3.
     wire _unused = &{1'b0, sdram_a12_nc, bist_running, bist_fail_addr, bist_fail_got,
-                     bist_fail_want, phase, phase_zero, c7m_rise};
+                     bist_fail_want, phase, phase_zero,
+                     bus_owned, dma_active, dma_capable, took_bus, running,
+                     arb_sane, relayed, master_took, cpu_present};
     // verilator lint_on UNUSED
 
 endmodule

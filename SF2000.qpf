@@ -28,5 +28,5 @@ DATE = "18:45:25  December 28, 2026"
 
 # Revisions
 
-PROJECT_REVISION = "pincheck"
+#PROJECT_REVISION = "pincheck"
 PROJECT_REVISION = "main_top"

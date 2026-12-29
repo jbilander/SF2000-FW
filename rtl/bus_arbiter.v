@@ -80,6 +80,15 @@ module bus_arbiter #(
     input  wire bg68_q,           // synchronised BG_n from our own 68SEC000
     input  wire boss_n_in,        // raw BOSS pin, sampled after settle
     input  wire e_ready,          // m6800 has an E source
+    // Advance one step per 7.159 MHz period. THE TIMERS BELOW ARE COUNTED IN
+    // 7 MHz TICKS, NOT IN clk CYCLES: T_SETTLE/T_ARB_TO/T_RESET are 10/20/150
+    // ms at 7.159 MHz and cnt is only 22 bits, so re-scaling them for a
+    // 171.818 MHz clock would need 25 bits and more logic. Driving this from
+    // sf2000_clk's c7m_rise instead keeps the whole design in one clock
+    // domain -- no transfers to analyse between the arbiter and anything
+    // else, and no synchronisers on bus_owned. Tie high only if clk really
+    // is 7.159 MHz.
+    input  wire tick,
 
     output wire bus_owned,        // we own the motherboard bus
     output wire dma_active,       // a Zorro master has been handed the bus
@@ -131,15 +140,21 @@ module bus_arbiter #(
     // On a healthy board this sets within a few clocks of ST_RUN and nothing
     // is lost. If DMA never works but the machine boots, one of these two
     // lines is the thing to put a scope on.
-    always @(posedge clk)
-        if (!took || !br_q || !bgack_q) sane_cnt <= 4'd0;
-        else if (sane_cnt != 4'd15)     sane_cnt <= sane_cnt + 4'd1;
-
-    always @(posedge clk)
-        if (!reset_q)                arb_sane <= 1'b0;
-        else if (sane_cnt == 4'd15)  arb_sane <= 1'b1;
+    always @(posedge clk) begin
+        if (tick) begin
+            if (!took || !br_q || !bgack_q) sane_cnt <= 4'd0;
+            else if (sane_cnt != 4'd15)     sane_cnt <= sane_cnt + 4'd1;
+        end
+    end
 
     always @(posedge clk) begin
+        if (tick) begin
+            if (!reset_q)                arb_sane <= 1'b0;
+            else if (sane_cnt == 4'd15)  arb_sane <= 1'b1;
+        end
+    end
+
+    always @(posedge clk) if (tick) begin
         cnt <= cnt + 22'd1;
         case (st)
 

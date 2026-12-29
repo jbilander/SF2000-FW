@@ -204,4 +204,60 @@ if {$sdram_constrained} {
         set_multicycle_path -hold  1 \
             -from [get_registers {sdram_ctrl:u_sdram|rdata[*]}] -to $bist_fail
     }
+
+    # The BIST's 24-bit address counter, same story.
+    #
+    # idx increments ONLY in S_GAP, and the machine cannot get back to S_GAP
+    # without passing S_LAUNCH and S_ACCESS:
+    #
+    #     S_GAP (idx <= idx+1) -> S_LAUNCH -> S_ACCESS (waits for ack) -> S_GAP
+    #
+    # That is three states, so three clocks, and it is three even if ack were
+    # to come back combinationally -- the states are sequential regardless.
+    # In practice S_ACCESS waits out a row activate plus CL3, so it is far
+    # more. Two cycles is therefore conservative, not a fudge.
+    #
+    # SCOPE MATTERS. This is -from idx -to idx deliberately. idx also feeds
+    # addr and pat(idx) -> wdata, and S_LAUNCH reads those on the very next
+    # edge: those are true single-cycle paths and must stay that way. Do not
+    # widen this to a bare -from.
+    #
+    # Without this, idx[13] -> idx[*] is the worst path in the whole design at
+    # -0.087 ns, 63% of it routing, and no fitter seed closes. It is a 24-bit
+    # carry chain being asked to settle in one 5.820 ns period when it has
+    # 17.46 ns. Like the lines above, this constrains the test harness, not
+    # the design, and goes when sdram_bist.v goes.
+    set bist_idx [get_registers {sdram_bist:u_bist|idx[*]}]
+    if {[get_collection_size $bist_idx] > 0} {
+        set_multicycle_path -setup 2 -from $bist_idx -to $bist_idx
+        set_multicycle_path -hold  1 -from $bist_idx -to $bist_idx
+    }
+}
+
+# ---------------------------------------------------------------------------
+# bus_arbiter: everything in it steps on the 7 MHz tick, not on clk_sys.
+#
+# All three of its always blocks are gated by `tick`, which main_top drives
+# from sf2000_clk's c7m_rise. That is a rising-edge detector on the
+# synchronised C7M -- (c7m_s[2:1] == 2'b01) -- so it is high for exactly one
+# clk_sys cycle in every 24. Every register in the module therefore updates
+# at most once per 24 cycles, and a register-to-register path inside it has
+# 24 x 5.820 = 139.68 ns, not 5.820.
+#
+# Four is deliberately conservative against that 24: it already gives any
+# arbiter path 23.28 ns, which is about four times the longest one, and it
+# does not depend on the tick ratio being exactly right.
+#
+# SCOPE. -from u_arb -to u_arb only. The module's outputs (reset_n_oe,
+# bg_n_oe and the rest) are combinational from these registers out to pads,
+# and those pad paths stay fully constrained -- they are not relaxed here.
+#
+# This is not cosmetic. Before it, cnt[1] -> st.ST_REQ sat at +0.033 ns and
+# the fitter was spending placement quality on it at full single-cycle
+# urgency, in the same tiles as sdram_ctrl's address path.
+# ---------------------------------------------------------------------------
+set arb_regs [get_registers {bus_arbiter:u_arb|*}]
+if {[get_collection_size $arb_regs] > 0} {
+    set_multicycle_path -setup 4 -from $arb_regs -to $arb_regs
+    set_multicycle_path -hold  3 -from $arb_regs -to $arb_regs
 }

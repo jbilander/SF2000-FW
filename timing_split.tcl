@@ -23,7 +23,7 @@ set dq { DQ0  DQ1  DQ2  DQ3  DQ4  DQ5  DQ6  DQ7
 
 set cmd { A0_SDRAM  A1_SDRAM  A2_SDRAM  A3_SDRAM  A4_SDRAM  A5_SDRAM
           A6_SDRAM  A7_SDRAM  A8_SDRAM  A9_SDRAM  A10_SDRAM A11_SDRAM
-          A12_SDRAM BA0_SDRAM BA1_SDRAM CS_SDRAM  RAS_SDRAM CAS_SDRAM
+          BA0_SDRAM BA1_SDRAM CS_SDRAM  RAS_SDRAM CAS_SDRAM
           WE_SDRAM  CKE_SDRAM LDQM_SDRAM UDQM_SDRAM }
 
 # ---- reads: DQ pad -> capture register --------------------------------------

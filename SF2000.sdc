@@ -261,3 +261,78 @@ if {[get_collection_size $arb_regs] > 0} {
     set_multicycle_path -setup 4 -from $arb_regs -to $arb_regs
     set_multicycle_path -hold  3 -from $arb_regs -to $arb_regs
 }
+
+# ---------------------------------------------------------------------------
+# fastmem_zii: rdata (clk_cap) -> fm_dout_r (clk_sys)
+#
+# sdram_ctrl captures DQ on clk_cap, whose phase is 240 deg (3880 ps), and
+# fastmem latches that word into fm_dout_r on clk_sys at 0 deg. Taken at face
+# value that is 5820 - 3880 = 1940 ps, and it is the only reason
+# rdata[6]/rdata[3] -> fm_dout_r[*] show up at about -0.08.
+#
+# IT IS NOT A 1940 ps PATH. fastmem waits for REGISTERED ack, not ack_early:
+# sdram_ctrl's own comment says rdata is captured "on this very edge" in
+# S_RD_DONE and "the requester sees [ack] one cycle from now with that value
+# standing on rdata". So the capture happens at 3880 ps of the S_RD_DONE
+# cycle, ack is high through the following cycle, and fm_dout_r latches at the
+# END of that following cycle -- 11640 ps after the S_RD_DONE edge. The data
+# is stable for 11640 - 3880 = 7760 ps.
+#
+# -setup 2 moves the latch edge to exactly 11640 ps, which is 7760 ps of
+# window: the real number, not a relaxation. -hold 1 puts the hold check back
+# at the relationship it had before, as with the BIST counter above.
+#
+# THIS EXCEPTION IS ONLY HONEST WHILE fastmem TAKES ack, NOT ack_early. If the
+# faster schedule is ever adopted to win back the wait state (see the note in
+# fastmem_zii.v), the latch moves a full clk_sys earlier, the window really is
+# 1940 ps, and THIS EXCEPTION MUST BE DELETED.
+# ---------------------------------------------------------------------------
+set fm_rdata [get_registers {sdram_ctrl:u_sdram|rdata[*]}]
+set fm_dout  [get_registers {fastmem_zii:u_fastmem|fm_dout_r[*]}]
+if {[get_collection_size $fm_rdata] > 0 && [get_collection_size $fm_dout] > 0} {
+    set_multicycle_path -setup 2 -from $fm_rdata -to $fm_dout
+    set_multicycle_path -hold  1 -from $fm_rdata -to $fm_dout
+}
+
+# ---------------------------------------------------------------------------
+# sdram_bist: done -> the SDRAM port muxes
+#
+# bist_done selects which requester owns sdram_ctrl's port, so it is the select
+# on all six mux groups (req, we, wr_valid, addr, wdata, byte_en) -- fanout 47.
+# Each mux output then feeds sdram_ctrl's row comparator, which puts ONE EXTRA
+# LOGIC LEVEL in front of a chain that was already five deep and already the
+# design's tightest path (sdram_bist|addr[10] -> hit at +0.134 before fast RAM
+# existed). Measured: six of the eight violated paths at seed 14 are
+# done -> b_addr[*] -> Mux1x -> hit~1 -> hit~4 -> hit~7 -> hit, worst -0.287.
+#
+# WHY THIS IS A MODE BIT AND NOT DATA. sdram_bist drives `done <= 1'b0` in
+# reset and `done <= 1'b1` when the sweep finishes, and NOWHERE ELSE -- it
+# latches once and never clears. At the single instant it rises:
+#
+#   * the sweep has run 2^SWEEP_BITS = 65536 words, about 3 ms;
+#   * bus_arbiter is still holding the Amiga in reset -- T_RESET is 150 ms --
+#     so the CPU is not running, fm_space is low, and there is no fast RAM
+#     access whose `hit` result could be read;
+#   * sdram_ctrl is idle between the sweep's last access and the first real one.
+#
+# After that it is constant for the life of the power cycle. So nothing
+# downstream of it is sampling changing data in normal operation.
+#
+# Two rather than false_path. The select is stable for roughly 26 million
+# clk_sys cycles either side of its one transition, so 2 is conservative by
+# seven orders of magnitude, and it keeps a BOUNDED check: if anyone ever makes
+# done dynamic, this is 2x optimistic instead of infinitely so.
+#
+# SCOPE is -from done only. Its whole fanout is those six mode muxes plus the
+# SD_CS status LED; no data path launches here. This goes when sdram_bist does
+# after bring-up, along with the two guarded BIST exceptions above.
+#
+# NOT RELAXED, and deliberately so: fastmem_zii|saddr_r[*] -> hit and
+# fastmem_zii|bstate.* -> sdram_we_n go through the same muxes but carry REAL
+# per-access data. They stay fully constrained.
+# ---------------------------------------------------------------------------
+set bist_done_reg [get_registers {sdram_bist:u_bist|done}]
+if {[get_collection_size $bist_done_reg] > 0} {
+    set_multicycle_path -setup 2 -from $bist_done_reg
+    set_multicycle_path -hold  1 -from $bist_done_reg
+}

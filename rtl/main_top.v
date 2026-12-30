@@ -191,6 +191,43 @@ module main_top (
     input  wire A2_3V3,       // P18
     input  wire A3_3V3,       // P17
 
+    // A23-A4. Needed from step 3b-ii on: fast RAM decodes the 1 MB region from
+    // A[23:20], the slot offset from A[19:1], and autoconfig matches $E8xxxx.
+    // There is deliberately no A0 -- the 68000 has none, the byte is selected
+    // by /UDS and /LDS, and the netlist confirms A0_3V3 never leaves the board.
+    input  wire A4_3V3,       // R18
+    input  wire A5_3V3,       // R17
+    input  wire A6_3V3,       // T18
+    input  wire A7_3V3,       // T17
+    input  wire A8_3V3,       // U18
+    input  wire A9_3V3,       // R16
+    input  wire A10_3V3,      // T16
+    input  wire A11_3V3,      // T15
+    input  wire A12_3V3,      // U17
+    input  wire A13_3V3,      // V17
+    input  wire A14_3V3,      // U16
+    input  wire A15_3V3,      // V16
+    input  wire A16_3V3,      // U15
+    input  wire A17_3V3,      // V15
+    input  wire A18_3V3,      // V14
+    input  wire A19_3V3,      // T14
+    input  wire A20_3V3,      // T13
+    input  wire A21_3V3,      // T12
+    input  wire A22_3V3,      // T11
+    input  wire A23_3V3,      // T10
+
+    // S1, the fast RAM size strap. RN1 pulls all four up, so an OPEN switch
+    // reads 1 and counts as 2 MB present. See fastmem_zii's header: the size
+    // is a POPCOUNT, which is what makes it order-independent.
+    input  wire RAMSZ0,       // H1
+    input  wire RAMSZ1,       // J1
+    input  wire RAMSZ2,       // K2
+    input  wire RAMSZ3,       // K1
+
+    // Zorro II autoconfig chain. R21 pulls CFGIN to +5V at J2.
+    input  wire CFGIN_3V3,    // U9
+    output wire CFGOUT_3V3,   // V8
+
     // Local 3V3 data bus. THREE things can drive this net: U7's B side, U10
     // (our own 68SEC000) and us. bus_buffers below is what keeps that from
     // being a fight -- see its header.
@@ -426,15 +463,56 @@ module main_top (
                             D7_3V3,  D6_3V3,  D5_3V3,  D4_3V3,
                             D3_3V3,  D2_3V3,  D1_3V3,  D0_3V3};
 
-    wire buf_read  = m68_busy &&  RW_3V3 && !m68_drive_d;
-    wire buf_write = m68_busy && !RW_3V3;
+    // BUG FIX, found while wiring fast RAM in. Step 3a conditioned all three
+    // requests on m68_busy, so during an ORDINARY pass-through cycle -- a
+    // plain read of Kickstart or chip RAM -- none of them was asserted,
+    // bus_buffers resolved want to T_IDLE, and U7 was switched OFF. The CPU
+    // would have read nothing at all from the motherboard. tb_bus_buffers
+    // could not catch it: it proves the handoff FSM never creates contention,
+    // which is true, but it never asks what main_top requests of it. Rev 2B is
+    // no help either -- it had no transceiver, the Trion drove the bus
+    // directly through the FETs, so U7 and its request logic are new here.
+    //
+    // The requests are now decoded from the ADDRESS AND DIRECTION, and are
+    // deliberately NOT gated on AS. Gating on AS would return U7 to T_IDLE in
+    // every gap between cycles, and the FSM spends DEAD+2 clocks on
+    // T_IDLE -> T_FPGA even though U7 is off in both -- five wasted clocks on
+    // every fast RAM access, against a read that takes about six.
+    //
+    //   want_fpga   everything WE answer, in either direction. U7 off.
+    //               Fast RAM writes are in here too: our CPU sources the data
+    //               and the FPGA reads the local bus directly, so U7 has
+    //               nothing to do, and keeping the request steady means
+    //               back-to-back fast RAM cycles never pay a turnaround.
+    //   want_write  any other write. Our CPU sources it and it has to get OUT,
+    //               so B->A.
+    //   want_read   everything else, which is also the resting state. A->B,
+    //               matching RN7's pull-up on DATA_DIR.
+    //
+    // iack_addr is decoded straight from the FC pins rather than from `iack`
+    // below, so that this has no AS in its path either; an interrupt
+    // acknowledge is answered with our own autovector, so U7 must be off from
+    // the first clock of the cycle, not from when vec_d finally asserts.
+    wire fm_sel_addr;                 // driven by fastmem_zii, see SDRAM below
+    wire iack_addr = bus_owned & FC2_3V3 & FC1_3V3 & FC0_3V3;
+
+    // ~bus_owned is in here so the transceiver sits OFF whenever the bus is
+    // not ours -- before the arbiter runs, and throughout a DMA burst. T_FPGA
+    // means "U7 off"; the FPGA cannot actually drive in that window because
+    // d_bus_oe is gated on `drive`, which requires bus_owned.
+    //
+    // These three are one-hot by construction, which matters: bus_buffers
+    // resolves a multi-hot request to T_IDLE rather than picking a winner.
+    wire buf_fpga  = ~bus_owned | m68_drive_d | iack_addr | fm_sel_addr;
+    wire buf_write = ~buf_fpga & ~RW_3V3;
+    wire buf_read  = ~buf_fpga &  RW_3V3;
     wire fpga_drive_ok, buf_busy;
 
     bus_buffers #(.DEAD(3)) u_buf (
         .clk           (clk_sys),
         .want_read     (buf_read),
         .want_write    (buf_write),
-        .want_fpga     (m68_drive_d),
+        .want_fpga     (buf_fpga),
         .oe_d_high     (OE_D_HIGH),
         .oe_d_low      (OE_D_LOW),
         .data_dir      (DATA_DIR),
@@ -448,8 +526,21 @@ module main_top (
     // AND the two would overlap.
     // vec_d wins over m6800: an interrupt acknowledge drives the low byte with
     // the autovector and nothing else is in flight during one.
-    wire [15:0] d_bus_out = vec_d ? {8'h00, avec} : m68_data;
-    wire [15:0] d_bus_oe  = vec_d       & drive ? 16'h00FF
+    // Every FPGA-sourced read now waits on fpga_drive_ok, the autovector
+    // included. In 3b-i vec_d did not: iack only turned U7 off once vec_d
+    // asserted, so the two could overlap. buf_fpga now requests T_FPGA from
+    // the first clock of the cycle instead, which makes the gate meaningful.
+    // The autoconfig nibble sits on D15:12 and so needs /UDS, hence the lanes
+    // term rather than a bare 16'hF000.
+    wire fm_rd = fm_space & RW_3V3;
+
+    wire [15:0] d_bus_out = vec_d    ? {8'h00, avec}
+                          : fm_ac_oe ? {fm_ac_dout, 12'h000}
+                          : fm_space ? fm_dout
+                          :            m68_data;
+    wire [15:0] d_bus_oe  = vec_d       & drive & fpga_drive_ok ? 16'h00FF
+                          : fm_ac_oe    & drive & fpga_drive_ok ? (16'hF000 & lanes)
+                          : fm_rd       & drive & fpga_drive_ok ? lanes
                           : m68_drive_d & drive & fpga_drive_ok ? lanes
                           :                                       16'h0000;
 
@@ -520,8 +611,11 @@ module main_top (
     // with AS: AS_CPU already forces this high when no cycle is running, so
     // adding AS changes nothing logically but drags the path through the whole
     // address comparator -- in the rev 2B firmware that alone cost 2.9 -> 11.2 ns.
-    wire iack_addr   = bus_owned & (fc == 3'b111);
-    wire as_mb_out   = AS_CPU_3V3 | iack_addr | m68_as_release;  // 3b-ii: | ram_sel_addr ...
+    // iack_addr is defined up in the U7 section, straight off the FC pins, so
+    // the transceiver request and this share one address-only decode.
+    // fm_sel_addr covers the fast RAM window AND the autoconfig space, and is
+    // likewise address-only -- which is what this comment is asking for.
+    wire as_mb_out   = AS_CPU_3V3 | iack_addr | m68_as_release | fm_sel_addr;
 
     // Released as soon as our own CPU grants the bus, NOT when we get around
     // to observing BGACK. sy_bgack is two clocks of synchroniser behind the
@@ -539,8 +633,23 @@ module main_top (
     // so one cannot leak into the following cycle. This is the third of the
     // three things bus_arbiter's header asked for: fwd_dtack drops with
     // bus_owned, so DTACK stops being forwarded when we lose the bus.
-    wire loc_ack   = iack_ack | (m68_ack & m68_data_ready);
-    wire fwd_dtack = bus_owned & ~iack & ~m68_busy;   // 3b-ii: & ~ram_sel ...
+    // Fast RAM and autoconfig answer locally, so DTACK must stop being
+    // forwarded for those cycles as well. fm_dtack_n and fm_ac_dtack_n are
+    // each self-qualified inside fastmem_zii -- fm_dtack_n only asserts from
+    // its own B_REQ or fm_hold, fm_ac_dtack_n only during an autoconfig
+    // access -- so they can be ORed in directly.
+    //
+    // fm_ready is the same lesson as m68_data_ready: only a cycle where WE
+    // source the data has to wait for the U7 handoff. A fast RAM or
+    // autoconfig WRITE needs no data from us, and gating it on fpga_drive_ok
+    // would hang the CPU on every one of them.
+    wire fm_drives = fm_rd | fm_ac_oe;
+    wire fm_ready  = fm_drives ? fpga_drive_ok : 1'b1;
+    wire fm_ack    = (~fm_dtack_n | ~fm_ac_dtack_n) & fm_ready;
+
+    wire loc_ack   = (iack_ack & fpga_drive_ok) | (m68_ack & m68_data_ready)
+                   | fm_ack;
+    wire fwd_dtack = bus_owned & ~iack & ~m68_busy & ~fm_sel_addr;
 
     // A 6800 WRITE needs no data from us, so only a READ waits for the U7
     // handoff. Gating on fpga_drive_ok alone -- which is what I suggested in
@@ -565,6 +674,94 @@ module main_top (
     wire [15:0] b_wdata;
     wire [1:0]  b_byte_en;
 
+    // -----------------------------------------------------------------------
+    // Zorro II autoconfig fast RAM
+    //
+    // Ported from base64_gateware; see fastmem_zii.v's header for what changed
+    // and why. The SDRAM handshake is interface-identical, so this is a
+    // wire-up. ack_early/rdata_live were left open before this step and are
+    // connected now -- they are what makes the read zero-wait-state.
+    // -----------------------------------------------------------------------
+    wire [23:1] a_bus = {A23_3V3, A22_3V3, A21_3V3, A20_3V3, A19_3V3, A18_3V3,
+                         A17_3V3, A16_3V3, A15_3V3, A14_3V3, A13_3V3, A12_3V3,
+                         A11_3V3, A10_3V3, A9_3V3,  A8_3V3,  A7_3V3,  A6_3V3,
+                         A5_3V3,  A4_3V3,  A3_3V3,  A2_3V3,  A1_3V3};
+
+    wire        fm_space, fm_dtack_n;
+    wire [15:0] fm_dout;
+    wire        fm_ac_access, fm_ac_oe, fm_ac_dtack_n;
+    wire [3:0]  fm_ac_dout;
+    wire        fm_req, fm_we, fm_wr_valid;
+    wire [23:0] fm_addr;
+    wire [15:0] fm_wdata;
+    wire [1:0]  fm_byte_en;
+
+    fastmem_zii #(
+        .MFG_ID  (16'h144A),
+        .PROD_ID (8'd14),
+        .SERIAL  (32'd0)
+    ) u_fastmem (
+        .clk          (clk_sys),
+        .reset        (sys_reset),
+        .ramsz_n      ({RAMSZ3, RAMSZ2, RAMSZ1, RAMSZ0}),
+
+        .cfgin_n      (CFGIN_3V3),
+        .as_n         (AS_CPU_3V3),
+        .uds_n        (UDS_3V3),
+        .lds_n        (LDS_3V3),
+        .rw           (RW_3V3),
+        .a            (a_bus),
+        .d_in         (d_bus_in),
+
+        .fm_sel_addr  (fm_sel_addr),
+        .fm_space     (fm_space),
+        .fm_dout      (fm_dout),
+        .fm_dtack_n   (fm_dtack_n),
+        .cfgout_n     (CFGOUT_3V3),
+
+        .fm_ac_access (fm_ac_access),
+        .fm_ac_dout   (fm_ac_dout),
+        .fm_ac_oe     (fm_ac_oe),
+        .fm_ac_dtack_n(fm_ac_dtack_n),
+
+        .req          (fm_req),
+        .we           (fm_we),
+        .saddr        (fm_addr),
+        .wdata        (fm_wdata),
+        .byte_en      (fm_byte_en),
+        .wr_valid     (fm_wr_valid),
+        .ack          (sd_ack),
+        .rdata        (sd_rdata),
+        .sdram_ready  (sd_ready),
+
+        // JP3's mapROM is not built yet. Tied off so the shadow is inert and
+        // the banks behave exactly like real ROM.
+        .maprom_load  (1'b0),
+        .maprom_active(1'b0)
+    );
+
+    // -----------------------------------------------------------------------
+    // Who owns the SDRAM port
+    //
+    // sdram_bist sweeps the whole device at power-up and is the only bring-up
+    // diagnostic for the memory, so it keeps the port until it finishes. With
+    // SWEEP_BITS=16 that is 64K words, about 3 ms, against the arbiter's 150 ms
+    // reset hold -- so in practice fast RAM cannot collide with it. The mux is
+    // here anyway rather than relying on that: the BIST is scaffolding and the
+    // timing of its departure should not be a correctness argument.
+    // -----------------------------------------------------------------------
+    wire        bist_req, bist_we, bist_wr_valid;
+    wire [23:0] bist_addr;
+    wire [15:0] bist_wdata;
+    wire [1:0]  bist_byte_en;
+
+    assign b_req      = bist_done ? fm_req      : bist_req;
+    assign b_we       = bist_done ? fm_we       : bist_we;
+    assign b_wr_valid = bist_done ? fm_wr_valid : bist_wr_valid;
+    assign b_addr     = bist_done ? fm_addr     : bist_addr;
+    assign b_wdata    = bist_done ? fm_wdata    : bist_wdata;
+    assign b_byte_en  = bist_done ? fm_byte_en  : bist_byte_en;
+
     sdram_ctrl #(
         .CLK_HZ   (170_250_960),  // PAL. NTSC is 171_818_182; only T_INIT_US
                                   // and the refresh divider care, and both
@@ -585,6 +782,9 @@ module main_top (
         .wdata      (b_wdata),
         .byte_en    (b_byte_en),
         .ack        (sd_ack),
+        // Left open ON PURPOSE. rdata_live is the raw DQ pads; see the note in
+        // fastmem_zii.v. Nothing in this design may reach DQ except the
+        // controller's own clk_cap capture register.
         .ack_early  (),
         .rdata      (sd_rdata),
         .rdata_live (),
@@ -627,12 +827,12 @@ module main_top (
         .clk       (clk_sys),
         .reset     (sys_reset),
         .ready     (sd_ready),
-        .req       (b_req),
-        .we        (b_we),
-        .wr_valid  (b_wr_valid),
-        .addr      (b_addr),
-        .wdata     (b_wdata),
-        .byte_en   (b_byte_en),
+        .req       (bist_req),
+        .we        (bist_we),
+        .wr_valid  (bist_wr_valid),
+        .addr      (bist_addr),
+        .wdata     (bist_wdata),
+        .byte_en   (bist_byte_en),
         .ack       (sd_ack),
         .rdata     (sd_rdata),
         .running   (bist_running),
@@ -695,15 +895,19 @@ module main_top (
     wire _unused = &{1'b0, sdram_a12_nc, bist_running, bist_fail_addr, bist_fail_got,
                      bist_fail_want, phase, phase_zero,
     //
-    // m68_ack IS STILL PARKED, and it must be gated when it is unparked:
+    // m68_ack was unparked in 3b-i and is gated there, as the note that used
+    // to sit here required: loc_ack takes (m68_ack & m68_data_ready), because
     // m6800 raises ack in the same cycle as drive_d, which is BEFORE
-    // fpga_drive_ok. Forwarding it as-is would tell our CPU the data is ready
-    // while U7 still owns the bus. Gate DTACK on fpga_drive_ok, not merely on
-    // !buf_busy. m68_as_release likewise waits for AS_MB, which is behind
-    // OE_ABUS, which is released once the arbiter is running.
+    // fpga_drive_ok, and forwarding it raw would tell our CPU the data is
+    // ready while U7 still owned the bus.
+    //
+    // fm_ac_access is the autoconfig cycle flag. fm_ac_oe and fm_ac_dtack_n
+    // carry everything main_top actually needs, and fm_sel_addr already
+    // covers the $E8xxxx decode for AS_MB and the U7 request, so this is
+    // parked rather than wired.
                      dma_active, dma_capable, took_bus, running,
                      arb_sane, relayed, master_took, cpu_present,
-                     buf_busy, JP1};
+                     buf_busy, JP1, fm_ac_access};
     // verilator lint_on UNUSED
 
 endmodule

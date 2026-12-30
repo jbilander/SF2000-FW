@@ -45,6 +45,14 @@ module tb_dtack;
 
     // DTACK_SRC 0 = registered from ack        (conservative)
     //           1 = combinational from ack_early (aggressive)
+    //           2 = combinational from ack, held (WHAT fastmem_zii DOES)
+    //
+    // Mode 2 was added when fastmem_zii went in. Mode 1 cannot be used by a
+    // real requester on this board: ack_early is paired with rdata_live, which
+    // is the raw DQ pads, and latching those into a clk_sys register misses
+    // setup by about 5 ns at 5.820 ns. Mode 0 is pessimistic by one clk_sys
+    // against what fastmem actually builds -- its fm_dtack_n is combinational
+    // from ack, held by fm_hold until AS rises, exactly as modelled here.
     parameter integer DTACK_SRC = 1;
 
     // SPECULATIVE START. 0 = the access begins when /AS reaches the FPGA, as
@@ -119,14 +127,23 @@ module tb_dtack;
         if (AS_n)          dtack_reg_n <= 1'b1;
         else if (ack)      dtack_reg_n <= 1'b0;
 
+    // Mode 2: the fastmem_zii shape -- combinational the instant ack appears,
+    // latched until /AS rises, because ack is a single-cycle pulse too.
+    reg dtack_hold_ack = 1'b0;
+    always @(posedge clk_sys or posedge AS_n)
+        if (AS_n)            dtack_hold_ack <= 1'b0;
+        else if (sel && ack) dtack_hold_ack <= 1'b1;
+
     assign dtack_n_fpga = (DTACK_SRC == 0) ? dtack_reg_n
+                        : (DTACK_SRC == 2) ? !(dtack_hold_ack || (sel && ack))
                                            : !(dtack_hold || (sel && ack_early));
 
     reg [15:0] rdata_held;
     // Now sourced from the REGISTERED rdata, captured on clk_cap, rather than
     // combinationally off the pins. That is the path the 24x budget models and
     // the one that has to work on real silicon.
-    always @(posedge clk_sys) if (ack_early) rdata_held <= rdata;
+    always @(posedge clk_sys)
+        if ((DTACK_SRC == 2) ? ack : ack_early) rdata_held <= rdata;
     assign d_fpga = rdata_held;
 
     // ---- DUT ------------------------------------------------------------

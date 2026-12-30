@@ -694,26 +694,6 @@ set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ13
 # deleting sdram_bist.v will invalidate this one.
 #------------------------------------------------------------------
 
-set_global_assignment -name VERILOG_FILE rtl/bus_buffers.v
-set_global_assignment -name VERILOG_FILE rtl/sdram_ctrl.v
-set_global_assignment -name VERILOG_FILE rtl/sdram_bist.v
-set_global_assignment -name SDC_FILE SF2000.sdc
-set_global_assignment -name VERILOG_FILE rtl/sf2000_clk.v
-set_global_assignment -name VERILOG_FILE rtl/clockport.v
-set_global_assignment -name VERILOG_FILE rtl/tx_cpu_buf.v
-set_global_assignment -name VERILOG_FILE rtl/shifter.v
-set_global_assignment -name VERILOG_FILE rtl/sdio.v
-set_global_assignment -name VERILOG_FILE rtl/sdcard.v
-set_global_assignment -name VERILOG_FILE rtl/rx_cpu_buf.v
-set_global_assignment -name VERILOG_FILE rtl/main_top.v
-set_global_assignment -name VERILOG_FILE rtl/m6800.v
-set_global_assignment -name VERILOG_FILE rtl/flash.v
-set_global_assignment -name VERILOG_FILE rtl/fifo.v
-set_global_assignment -name VERILOG_FILE rtl/fastram.v
-set_global_assignment -name VERILOG_FILE rtl/bus_arbiter.v
-set_global_assignment -name VERILOG_FILE rtl/autoconfig_zii.v
-set_global_assignment -name QIP_FILE rtl/pll85.qip
-set_global_assignment -name QIP_FILE rtl/pll171.qip
 #------------------------------------------------------------------
 # PLACEMENT SEED
 #
@@ -739,6 +719,79 @@ set_global_assignment -name QIP_FILE rtl/pll171.qip
 # the critical path -- a seed is specific to a netlist, and
 # deleting sdram_bist.v will invalidate this one.
 #------------------------------------------------------------------
-set_global_assignment -name SEED 8
+
+set_global_assignment -name VERILOG_FILE rtl/fastmem_zii.v
+set_global_assignment -name VERILOG_FILE rtl/bus_buffers.v
+set_global_assignment -name VERILOG_FILE rtl/sdram_ctrl.v
+set_global_assignment -name VERILOG_FILE rtl/sdram_bist.v
+set_global_assignment -name SDC_FILE SF2000.sdc
+set_global_assignment -name VERILOG_FILE rtl/sf2000_clk.v
+set_global_assignment -name VERILOG_FILE rtl/clockport.v
+set_global_assignment -name VERILOG_FILE rtl/tx_cpu_buf.v
+set_global_assignment -name VERILOG_FILE rtl/shifter.v
+set_global_assignment -name VERILOG_FILE rtl/sdio.v
+set_global_assignment -name VERILOG_FILE rtl/sdcard.v
+set_global_assignment -name VERILOG_FILE rtl/rx_cpu_buf.v
+set_global_assignment -name VERILOG_FILE rtl/main_top.v
+set_global_assignment -name VERILOG_FILE rtl/m6800.v
+set_global_assignment -name VERILOG_FILE rtl/flash.v
+set_global_assignment -name VERILOG_FILE rtl/fifo.v
+set_global_assignment -name VERILOG_FILE rtl/fastram.v
+set_global_assignment -name VERILOG_FILE rtl/bus_arbiter.v
+set_global_assignment -name VERILOG_FILE rtl/autoconfig_zii.v
+set_global_assignment -name QIP_FILE rtl/pll85.qip
+set_global_assignment -name QIP_FILE rtl/pll171.qip
+#------------------------------------------------------------------
+# PLACEMENT SEED
+#
+# Found by sweep_seed.sh over seeds 1..16.
+# Slow 1200mV 85C worst setup slack: -5.085 ns
+#
+# The clk_sys critical path is ~72% routing on a die at 1%
+# interconnect usage, so placement choice is worth more than
+# another level of logic. Re-sweep after any change that moves
+# the critical path -- a seed is specific to a netlist, and
+# deleting sdram_bist.v will invalidate this one.
+#------------------------------------------------------------------
+
+#------------------------------------------------------------------
+# PLACEMENT SEED
+#
+# Found by sweep_seed.sh over seeds 1..16.
+# Slow 1200mV 85C worst setup slack: -0.197 ns
+#
+# The clk_sys critical path is ~72% routing on a die at 1%
+# interconnect usage, so placement choice is worth more than
+# another level of logic. Re-sweep after any change that moves
+# the critical path -- a seed is specific to a netlist, and
+# deleting sdram_bist.v will invalidate this one.
+#------------------------------------------------------------------
+
+#------------------------------------------------------------------
+# PLACEMENT SEED
+#
+# Found by sweep_seed.sh over seeds 1..16.
+# Slow 1200mV 85C worst setup slack: -0.287 ns
+#
+# The clk_sys critical path is ~72% routing on a die at 1%
+# interconnect usage, so placement choice is worth more than
+# another level of logic. Re-sweep after any change that moves
+# the critical path -- a seed is specific to a netlist, and
+# deleting sdram_bist.v will invalidate this one.
+#------------------------------------------------------------------
+
+#------------------------------------------------------------------
+# PLACEMENT SEED
+#
+# Found by sweep_seed.sh over seeds 1..16.
+# Slow 1200mV 85C worst setup slack: 0.115 ns
+#
+# The clk_sys critical path is ~72% routing on a die at 1%
+# interconnect usage, so placement choice is worth more than
+# another level of logic. Re-sweep after any change that moves
+# the critical path -- a seed is specific to a netlist, and
+# deleting sdram_bist.v will invalidate this one.
+#------------------------------------------------------------------
+set_global_assignment -name SEED 11
 
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top

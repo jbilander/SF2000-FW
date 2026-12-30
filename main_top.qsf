@@ -726,6 +726,19 @@ set_global_assignment -name QIP_FILE rtl/pll171.qip
 # the critical path -- a seed is specific to a netlist, and
 # deleting sdram_bist.v will invalidate this one.
 #------------------------------------------------------------------
-set_global_assignment -name SEED 1
+
+#------------------------------------------------------------------
+# PLACEMENT SEED
+#
+# Found by sweep_seed.sh over seeds 1..16.
+# Slow 1200mV 85C worst setup slack: 0.134 ns
+#
+# The clk_sys critical path is ~72% routing on a die at 1%
+# interconnect usage, so placement choice is worth more than
+# another level of logic. Re-sweep after any change that moves
+# the critical path -- a seed is specific to a netlist, and
+# deleting sdram_bist.v will invalidate this one.
+#------------------------------------------------------------------
+set_global_assignment -name SEED 8
 
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top

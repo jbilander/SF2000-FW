@@ -176,6 +176,20 @@ module main_top (
     input  wire AS_CPU_3V3,   // K17  our own 68SEC000's /AS
     input  wire RW_3V3,       // C18
     input  wire JP2,          // R10  closed (low) = generate E; 10k to 3V3 (R26)
+    input  wire JP1,          // G1   7 MHz / turbo; parked, turbo not built yet
+
+    // Cycle pass-through and interrupt acknowledge ---------------------------
+    inout  wire AS_MB_3V3,    // T7   through U6 bank 1
+    input  wire DTACK_MB_3V3, // U6   the motherboard's answer
+    output wire DTACK_CPU_3V3,// D17  straight to U10 pin 2, no buffer
+    input  wire FC0_3V3,      // M17  function code; 111 = interrupt acknowledge
+    input  wire FC1_3V3,      // M18
+    input  wire FC2_3V3,      // J16
+    input  wire UDS_3V3,      // C14  byte lanes, for `lanes` below
+    input  wire LDS_3V3,      // C13
+    input  wire A1_3V3,       // P16  A[3:1] is the autovector level
+    input  wire A2_3V3,       // P18
+    input  wire A3_3V3,       // P17
 
     // Local 3V3 data bus. THREE things can drive this net: U7's B side, U10
     // (our own 68SEC000) and us. bus_buffers below is what keeps that from
@@ -432,25 +446,114 @@ module main_top (
     // belt-and-braces: m6800 raises drive_d the instant it enters VP_ACK,
     // which is several cycles before U7 has actually let go, so without this
     // AND the two would overlap.
-    wire        drive_d_now = fpga_drive_ok & m68_drive_d;
-    wire [15:0] d_bus_out   = m68_data;
+    // vec_d wins over m6800: an interrupt acknowledge drives the low byte with
+    // the autovector and nothing else is in flight during one.
+    wire [15:0] d_bus_out = vec_d ? {8'h00, avec} : m68_data;
+    wire [15:0] d_bus_oe  = vec_d       & drive ? 16'h00FF
+                          : m68_drive_d & drive & fpga_drive_ok ? lanes
+                          :                                       16'h0000;
 
-    assign D0_3V3  = drive_d_now ? d_bus_out[0]  : 1'bz;
-    assign D1_3V3  = drive_d_now ? d_bus_out[1]  : 1'bz;
-    assign D2_3V3  = drive_d_now ? d_bus_out[2]  : 1'bz;
-    assign D3_3V3  = drive_d_now ? d_bus_out[3]  : 1'bz;
-    assign D4_3V3  = drive_d_now ? d_bus_out[4]  : 1'bz;
-    assign D5_3V3  = drive_d_now ? d_bus_out[5]  : 1'bz;
-    assign D6_3V3  = drive_d_now ? d_bus_out[6]  : 1'bz;
-    assign D7_3V3  = drive_d_now ? d_bus_out[7]  : 1'bz;
-    assign D8_3V3  = drive_d_now ? d_bus_out[8]  : 1'bz;
-    assign D9_3V3  = drive_d_now ? d_bus_out[9]  : 1'bz;
-    assign D10_3V3 = drive_d_now ? d_bus_out[10] : 1'bz;
-    assign D11_3V3 = drive_d_now ? d_bus_out[11] : 1'bz;
-    assign D12_3V3 = drive_d_now ? d_bus_out[12] : 1'bz;
-    assign D13_3V3 = drive_d_now ? d_bus_out[13] : 1'bz;
-    assign D14_3V3 = drive_d_now ? d_bus_out[14] : 1'bz;
-    assign D15_3V3 = drive_d_now ? d_bus_out[15] : 1'bz;
+    assign D0_3V3  = d_bus_oe[0] ? d_bus_out[0]  : 1'bz;
+    assign D1_3V3  = d_bus_oe[1] ? d_bus_out[1]  : 1'bz;
+    assign D2_3V3  = d_bus_oe[2] ? d_bus_out[2]  : 1'bz;
+    assign D3_3V3  = d_bus_oe[3] ? d_bus_out[3]  : 1'bz;
+    assign D4_3V3  = d_bus_oe[4] ? d_bus_out[4]  : 1'bz;
+    assign D5_3V3  = d_bus_oe[5] ? d_bus_out[5]  : 1'bz;
+    assign D6_3V3  = d_bus_oe[6] ? d_bus_out[6]  : 1'bz;
+    assign D7_3V3  = d_bus_oe[7] ? d_bus_out[7]  : 1'bz;
+    assign D8_3V3  = d_bus_oe[8] ? d_bus_out[8]  : 1'bz;
+    assign D9_3V3  = d_bus_oe[9] ? d_bus_out[9]  : 1'bz;
+    assign D10_3V3 = d_bus_oe[10] ? d_bus_out[10] : 1'bz;
+    assign D11_3V3 = d_bus_oe[11] ? d_bus_out[11] : 1'bz;
+    assign D12_3V3 = d_bus_oe[12] ? d_bus_out[12] : 1'bz;
+    assign D13_3V3 = d_bus_oe[13] ? d_bus_out[13] : 1'bz;
+    assign D14_3V3 = d_bus_oe[14] ? d_bus_out[14] : 1'bz;
+    assign D15_3V3 = d_bus_oe[15] ? d_bus_out[15] : 1'bz;
+
+    // -----------------------------------------------------------------------
+    // Cycle pass-through and interrupt acknowledge
+    //
+    // Ported from T8Q144-dev, which is the tested rev 2B firmware. Adapted
+    // only where rev 3A differs: the Trion needs split IN/OUT/OE ports for
+    // every tri-state, MAX 10 has real inouts, so those collapse into `? :`.
+    //
+    // NOTE there is deliberately no turbo mode here. T8Q144-dev's own header
+    // says "STILL MISSING: maprom, clockport, turbo" and it parks JP1, so the
+    // registered AS/DTACK variants belong to a feature that has not been
+    // built yet. JP1 stays parked here too.
+    // -----------------------------------------------------------------------
+    wire [2:0] fc      = {FC2_3V3, FC1_3V3, FC0_3V3};
+    wire       cpu_as  = ~AS_CPU_3V3;
+    wire       iack    = cpu_as & (fc == 3'b111) & bus_owned;
+
+    // Only the addressed lane. A cycle with neither strobe transfers nothing,
+    // so not driving it is correct by definition rather than merely safe.
+    wire [15:0] lanes = {{8{~UDS_3V3}}, {8{~LDS_3V3}}};
+    wire        drive = cpu_as & bus_owned & (~UDS_3V3 | ~LDS_3V3);
+
+    // AVEC is strapped high through RN5 and cannot be driven, so the only way
+    // to end an interrupt acknowledge is DTACK plus a vector byte. AS is never
+    // forwarded for one: Gary decodes $FFFFFx as ROM and would drive the same
+    // data bus we are.
+    wire [7:0] avec = 8'd24 + {5'd0, A3_3V3, A2_3V3, A1_3V3};   // 25..31
+
+    reg       vec_d    = 1'b0;
+    reg       iack_ack = 1'b0;
+    reg [1:0] iack_dly = 2'd0;
+    always @(posedge clk_sys) begin
+        if (!bus_owned || AS_CPU_3V3) begin
+            vec_d    <= 1'b0;
+            iack_ack <= 1'b0;
+            iack_dly <= 2'd0;
+        end else if (!sy_as_cpu[1] && fc == 3'b111) begin
+            if (iack_dly == 2'd1) begin         // one clock for the bus to clear
+                vec_d    <= 1'b1;
+                iack_ack <= 1'b1;
+            end else
+                iack_dly <= iack_dly + 2'd1;
+        end
+    end
+
+    // AS is withheld for anything we answer ourselves; Gary qualifies every
+    // decode on AS, so this is what keeps the motherboard out of the cycle.
+    // The OR terms are decoded from the ADDRESS ONLY and are NOT qualified
+    // with AS: AS_CPU already forces this high when no cycle is running, so
+    // adding AS changes nothing logically but drags the path through the whole
+    // address comparator -- in the rev 2B firmware that alone cost 2.9 -> 11.2 ns.
+    wire iack_addr   = bus_owned & (fc == 3'b111);
+    wire as_mb_out   = AS_CPU_3V3 | iack_addr | m68_as_release;  // 3b-ii: | ram_sel_addr ...
+
+    // Released as soon as our own CPU grants the bus, NOT when we get around
+    // to observing BGACK. sy_bgack is two clocks of synchroniser behind the
+    // pin and a master can drive AS the moment it asserts BGACK, so keying
+    // this off bus_owned ALONE -- which is what I wrote first -- leaves us
+    // driving AS_MB against the master for ~280 ns at the start of every DMA
+    // burst. BG_CPU_3V3 is used raw and falls before BGACK, which closes the
+    // window; the cpu_as term keeps us driving if a cycle of ours is still in
+    // flight.
+    wire as_mb_oe    = bus_owned & (BG_CPU_3V3 | cpu_as);
+    assign AS_MB_3V3 = as_mb_oe ? as_mb_out : 1'bz;
+
+    // Gary answers a 6800 cycle with VPA and never with DTACK, so forwarding
+    // is safe until we know which it is. Local acks are qualified with live AS
+    // so one cannot leak into the following cycle. This is the third of the
+    // three things bus_arbiter's header asked for: fwd_dtack drops with
+    // bus_owned, so DTACK stops being forwarded when we lose the bus.
+    wire loc_ack   = iack_ack | (m68_ack & m68_data_ready);
+    wire fwd_dtack = bus_owned & ~iack & ~m68_busy;   // 3b-ii: & ~ram_sel ...
+
+    // A 6800 WRITE needs no data from us, so only a READ waits for the U7
+    // handoff. Gating on fpga_drive_ok alone -- which is what I suggested in
+    // step 3a -- hangs the CPU on every 6800 write, because drive_d is 0 there
+    // and fpga_drive_ok therefore never rises.
+    wire m68_data_ready = m68_drive_d ? fpga_drive_ok : 1'b1;
+
+    assign DTACK_CPU_3V3 = (fwd_dtack ? DTACK_MB_3V3 : 1'b1) & ~(loc_ack & cpu_as);
+
+    // Address/control FETs. RN7 pulls this up, so the board rests isolated and
+    // closes only once the arbiter is running. Left closed during DMA on
+    // purpose: it is how the FPGA snoops a master's address for fast RAM.
+    assign OE_ABUS = ~running;
 
     // -----------------------------------------------------------------------
     // SDRAM
@@ -543,7 +646,6 @@ module main_top (
     // -----------------------------------------------------------------------
     // Safe idle
     // -----------------------------------------------------------------------
-    assign OE_ABUS   = 1'b1;   // FET switches open
     // OE_D_HIGH / OE_D_LOW / DATA_DIR are driven by bus_buffers now.
 
     assign CP_BUF_OE = 1'b1;   // both clockport transceivers in high-Z
@@ -598,10 +700,10 @@ module main_top (
     // fpga_drive_ok. Forwarding it as-is would tell our CPU the data is ready
     // while U7 still owns the bus. Gate DTACK on fpga_drive_ok, not merely on
     // !buf_busy. m68_as_release likewise waits for AS_MB, which is behind
-    // OE_ABUS -- still tied high, so no 6800 cycle reaches real hardware yet.
+    // OE_ABUS, which is released once the arbiter is running.
                      dma_active, dma_capable, took_bus, running,
                      arb_sane, relayed, master_took, cpu_present,
-                     m68_as_release, m68_ack, buf_busy};
+                     buf_busy, JP1};
     // verilator lint_on UNUSED
 
 endmodule

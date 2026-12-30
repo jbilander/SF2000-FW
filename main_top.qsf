@@ -97,16 +97,15 @@
 # rtl/sdram_ctrl.v documents the parameter set to revert to.
 # ===========================================================================
 
-set_global_assignment -name FAMILY "MAX 10 FPGA"
-set_global_assignment -name DEVICE 10M04SCU324C8G
-set_global_assignment -name DEVICE_MIGRATION_LIST "10M04SCU324C8G,10M02SCU324C8G"
+set_global_assignment -name FAMILY "MAX 10"
+set_global_assignment -name DEVICE 10M04SCU324I7G
 set_global_assignment -name TOP_LEVEL_ENTITY main_top
 set_global_assignment -name ORIGINAL_QUARTUS_VERSION 23.1STD.1
 set_global_assignment -name PROJECT_CREATION_TIME_DATE "11:37:13  DECEMBER 24, 2026"
 set_global_assignment -name LAST_QUARTUS_VERSION "23.1std.1 Lite Edition"
 set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
-set_global_assignment -name MIN_CORE_JUNCTION_TEMP 0
-set_global_assignment -name MAX_CORE_JUNCTION_TEMP 85
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP "-40"
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 100
 set_global_assignment -name ERROR_CHECK_FREQUENCY_DIVISOR 256
 set_global_assignment -name EDA_GENERATE_FUNCTIONAL_NETLIST OFF -section_id eda_board_design_timing
 set_global_assignment -name EDA_GENERATE_FUNCTIONAL_NETLIST OFF -section_id eda_board_design_symbol
@@ -121,9 +120,7 @@ set_global_assignment -name POWER_DEFAULT_INPUT_IO_TOGGLE_RATE "12.5 %"
 set_global_assignment -name PARTITION_NETLIST_TYPE SOURCE -section_id Top
 set_global_assignment -name PARTITION_FITTER_PRESERVATION_LEVEL PLACEMENT_AND_ROUTING -section_id Top
 set_global_assignment -name PARTITION_COLOR 16764057 -section_id Top
-set_global_assignment -name DEVICE_FILTER_PACKAGE UBGA
 set_global_assignment -name DEVICE_FILTER_PIN_COUNT 324
-set_global_assignment -name DEVICE_FILTER_SPEED_GRADE 8
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"
 set_global_assignment -name RESERVE_ALL_UNUSED_PINS_NO_OUTPUT_GND "AS INPUT TRI-STATED"
 set_global_assignment -name ENABLE_DEVICE_WIDE_RESET OFF
@@ -628,98 +625,6 @@ set_instance_assignment -name IO_STANDARD "3.0-V LVTTL" -to DQ13
 # this file belongs to the netlist it was found on.
 # ===========================================================================
 
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: 0.025 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: -0.087 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: -0.103 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: 0.327 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
-
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: 0.156 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: 0.236 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: 0.134 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
 set_global_assignment -name VERILOG_FILE rtl/fastmem_zii.v
 set_global_assignment -name VERILOG_FILE rtl/bus_buffers.v
 set_global_assignment -name VERILOG_FILE rtl/sdram_ctrl.v
@@ -741,57 +646,7 @@ set_global_assignment -name VERILOG_FILE rtl/bus_arbiter.v
 set_global_assignment -name VERILOG_FILE rtl/autoconfig_zii.v
 set_global_assignment -name QIP_FILE rtl/pll85.qip
 set_global_assignment -name QIP_FILE rtl/pll171.qip
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: -5.085 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
 
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: -0.197 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: -0.287 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-
-#------------------------------------------------------------------
-# PLACEMENT SEED
-#
-# Found by sweep_seed.sh over seeds 1..16.
-# Slow 1200mV 85C worst setup slack: 0.115 ns
-#
-# The clk_sys critical path is ~72% routing on a die at 1%
-# interconnect usage, so placement choice is worth more than
-# another level of logic. Re-sweep after any change that moves
-# the critical path -- a seed is specific to a netlist, and
-# deleting sdram_bist.v will invalidate this one.
-#------------------------------------------------------------------
-set_global_assignment -name SEED 11
+set_global_assignment -name SEED 3
 
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top

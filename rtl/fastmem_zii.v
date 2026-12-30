@@ -69,7 +69,15 @@ module fastmem_zii #(
 
     // ---- Amiga bus, already in the clk domain -----------------------------
     input  wire        cfgin_n,
-    input  wire        as_n,
+    input  wire        as_n,       // the CPU's /AS. AUTOCONFIG USES THIS ALONE.
+    // A Zorro II master's cycle addressing us, active low. main_top derives it
+    // from dma_active and the master's /AS on AS_MB. It is SEPARATE from as_n
+    // on purpose: the memory window answers either cycle, but autoconfig must
+    // answer the CPU only. A master has no business in $E8xxxx, and letting a
+    // DMA cycle reach the ladder could shut the board up or reassign its base
+    // mid-session. Rev 2B is no guide here -- its fastram had no autoconfig
+    // inside it, so the two qualifiers never had to be kept apart.
+    input  wire        dma_n,
     input  wire        uds_n,
     input  wire        lds_n,
     input  wire        rw,           // 1 = read
@@ -91,6 +99,11 @@ module fastmem_zii #(
     //     only takes about six.
     output wire        fm_sel_addr,
     output wire        fm_space,     // this cycle is fast RAM: withhold AS_MB
+    // Completion during a DMA cycle. main_top turns this into an open-collector
+    // pull on DTACK_MB: U6 channel 2's /OE is strapped to GND, so that ball is
+    // wired to the live Amiga /DTACK at all times with no isolation -- it may
+    // be driven 0 or released, never driven 1.
+    output wire        fm_ack_dma,
     output reg  [15:0] fm_dout,
     output reg         fm_dtack_n,
     output reg         cfgout_n,
@@ -394,7 +407,37 @@ end
 // write cycle. The address compare is what gets registered.
 wire mr_space = mr_win_r && ((rw & maprom_active) | (~rw & maprom_load));
 
-assign fm_space = (owns_r || mr_space) && !as_n;
+// EITHER cycle reaches the memory window: the CPU's, or a Zorro master's. The
+// address, R/W and the data strobes arrive on the same pins in both cases --
+// during DMA the master drives them onto the local bus through U4/U5, whose
+// FETs are closed whenever OE_ABUS is low, which is whenever the arbiter is
+// running. So no second set of inputs is needed, only a second qualifier.
+wire cyc_n = as_n & dma_n;
+
+// THE DMA BRANCH IS REGISTERED; THE CPU BRANCH IS NOT.
+//
+// Qualifying fm_space with the DMA cycle combinationally cost 0.46 ns across
+// the whole request region: dma_active_q -> dma_cyc -> dma_n -> cyc_n ->
+// fm_space -> fm_req_now -> the b_req mux -> the controller's command decode
+// -> RAS/CAS/WE is one clock, and owns_r -> sdram_we_n went from +0.115 to
+// -0.344 just from the extra gate in front of fm_space.
+//
+// Registering the DMA branch ends that chain at a flop. IT COSTS THE CPU PATH
+// NOTHING: with maprom tied off mr_space folds away, so fm_space was owns_r &
+// ~as_n -- two inputs -- and becomes three with dma_space_r ORed in. A MAX 10
+// LCCOMB is a four-input LUT, so it is still ONE level either way.
+//
+// Recognising a DMA cycle now takes three clk_sys, 17.46 ns, against the
+// master's 139.68 ns cycle -- 12.5%, and the address is valid before /AS falls.
+reg dma_space_r = 1'b0;
+always @(posedge clk) dma_space_r <= (owns_r || mr_space) && !dma_n;
+
+assign fm_space = ((owns_r || mr_space) && !as_n) || dma_space_r;
+
+// Completion, routed to DTACK_MB by main_top. fm_dtack_n is already
+// self-qualified by bstate, so the only extra condition is that this is in
+// fact a DMA cycle and not the CPU's.
+assign fm_ack_dma = ~fm_dtack_n & ~dma_n;
 
 // Everything this module answers, address-only. See the port comment.
 assign fm_sel_addr = owns_r || mr_space || ac_sel_addr;
@@ -429,8 +472,11 @@ wire [23:0] sdram_word = mr_win ? {5'b01000, mr_ext, a[18:1]}
 reg [23:0] saddr_r;
 always @(posedge clk) saddr_r <= sdram_word;
 
+// ((rw && !ds_n) || (!rw)) reduces to (!rw || !ds_n): rw=0 gives true in
+// both, rw=1 gives !ds_n in both. Same function, one gate instead of three,
+// and it sits on the request path that is currently critical.
 wire fm_req_now = fm_space && sdram_ready && (bstate == B_IDLE)
-                  && ((rw && !ds_n) || (!rw));
+                  && (!rw || !ds_n);
 
 // ---------------------------------------------------------------------------
 // Bus <-> controller bridge FSM.
@@ -536,7 +582,10 @@ always @(posedge clk) begin
             end
         end
         B_DONE: begin
-            if (as_n) begin
+            // cyc_n, not as_n: on a DMA cycle it is the MASTER's /AS that ends
+            // the transaction. Waiting on as_n alone would free the bridge
+            // while the master still had its cycle open.
+            if (cyc_n) begin
                 fm_hold <= 1'b0;
                 bstate  <= B_IDLE;
             end

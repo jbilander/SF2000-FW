@@ -32,6 +32,20 @@
 # Timing Analyzer (seed affects placement, not synthesis), and records the
 # worst setup slack at all three corners. ~11 s per seed.
 #
+# Column titles come from the corners quartus_sta actually analysed, which
+# depend on MIN_/MAX_CORE_JUNCTION_TEMP. Do not assume 85C/0C.
+#
+# WHAT 48 SEEDS SETTLED
+#
+# On the 10M04SCU324C8G at 0/85 with DMA in, seeds 1..48 gave a distribution
+# centred near -0.53 ns with ONE outlier at -0.049 (seed 8) and nothing else
+# past -0.2. No seed cleared. The lesson is the limit of this script: a seed
+# sweep is worth trying when the deficit is inside the spread, but a thin
+# upper tail across 48 samples means the part, not the placement, is short.
+# The same netlist on a 10M04SCU324I7G at -40/100 passed on 8 of 16 seeds,
+# best +0.362 at Slow 100C -- clearing by a third of a nanosecond while
+# absorbing 15 C MORE derating than the C8 was ever asked to.
+#
 # USAGE
 #     cd ~/Projects/SF2000-FW
 #     ./sweep_seed.sh                 # seeds 1..16
@@ -99,9 +113,8 @@ echo "Synthesising once (seed does not affect synthesis)..."
 echo "  ok"
 echo
 
-printf '%-6s %10s %10s %10s %10s\n' seed "slow85C" "slow0C" "fast0C" "TNS85C"
-printf '%-6s %10s %10s %10s %10s\n' ------ ---------- ---------- ---------- ----------
-
+# The header is printed inside the loop, from the corner names found in the
+# first seed's log -- see the note on corner names below.
 for seed in $(seq "$FIRST" "$LAST"); do
     cp "$CLEAN" "$QSF"
     {
@@ -118,25 +131,75 @@ for seed in $(seq "$FIRST" "$LAST"); do
     fi
     "$QUARTUS_BIN/quartus_sta" "$PROJECT" -c "$REVISION" >> "$LOG" 2>&1
 
-    # Three corners are analysed in order: Slow 85C, Slow 0C, Fast 0C.
-    mapfile -t SLACKS < <(grep 'Worst-case setup slack is' "$LOG" | awk '{print $NF}')
-    S85="${SLACKS[0]:-?}"; S0="${SLACKS[1]:-?}"; F0="${SLACKS[2]:-?}"
+    # CORNER NAMES ARE NOT HARDCODED, and must never be again. They are a
+    # function of MIN_/MAX_CORE_JUNCTION_TEMP, not of the design: at 0/85 the
+    # models are "Slow 1200mV 85C", "Slow 1200mV 0C", "Fast 1200mV 0C", and at
+    # -40/100 every one of those names changes to 100C/-40C/-40C.
+    #
+    # The earlier version grepped literally for "Analyzing Slow 1200mV 85C
+    # Model" to find the TNS table. On the 10M04SCU324I7G at -40/100 that
+    # string does not occur, awk matched nothing, and `${TNS:-0.000}` filled
+    # the column with 0.000 -- which is exactly the value a PASSING corner
+    # reports. A whole 16-seed sweep came back reading as though every seed
+    # had zero negative slack. The slack columns were positional so they
+    # stayed correct, which made the bad column look all the more plausible.
+    #
+    # So: parse label, slack and TNS together, in one pass, keyed off the
+    # corner header rather than any particular temperature, and pair them by
+    # construction instead of by index.
+    mapfile -t ROWS < <(awk '
+        /Analyzing (Slow|Fast) [0-9]+mV -?[0-9]+C Model/ {
+            match($0, /(Slow|Fast) [0-9]+mV -?[0-9]+C/)
+            lbl = substr($0, RSTART, RLENGTH)
+            gsub(/ [0-9]+mV /, "", lbl)        # "Slow 1200mV 100C" -> "Slow100C"
+            corner = lbl; want_slack = 1; next
+        }
+        want_slack && /Worst-case setup slack is/ {
+            slack = $NF; want_slack = 0; want_tns = 1; next
+        }
+        want_tns && /Info \(332119\): *-?[0-9]/ {
+            print corner, slack, $4; want_tns = 0; next
+        }' "$LOG")
 
-    # TNS for the worst clock at the hot corner: first data row of the first
-    # slack table, whose second field is the total negative slack.
-    TNS=$(awk '/Analyzing Slow 1200mV 85C Model/{c=1}
-               c && /Info \(332119\):  *-?[0-9]/{print $4; exit}' "$LOG")
+    LBL=(); SLK=(); TNS=()
+    for row in "${ROWS[@]}"; do
+        read -r l s t <<< "$row"
+        LBL+=("$l"); SLK+=("$s"); TNS+=("$t")
+    done
 
-    printf '%-6s %10s %10s %10s %10s\n' "$seed" "$S85" "$S0" "$F0" "${TNS:-0.000}"
-    echo "$S85 $seed" >> "$RESULTS"
+    # Header is printed from the corners actually analysed, once we have seen
+    # them, so the column titles can never drift from the data underneath.
+    if [ -z "${HEADER_DONE:-}" ]; then
+        printf '%-6s %12s %12s %12s %10s\n' \
+               seed "${LBL[0]:-corner1}" "${LBL[1]:-corner2}" "${LBL[2]:-corner3}" \
+               "TNS ${LBL[0]:-}"
+        printf '%-6s %12s %12s %12s %10s\n' \
+               ------ ------------ ------------ ------------ ----------
+        HEADER_DONE=1
+        HOT_LABEL="${LBL[0]:-unknown corner}"
+    fi
+
+    # A missing value prints as `?`, never as a number. `?` sorts away from
+    # the winners and is visible; 0.000 is indistinguishable from success.
+    printf '%-6s %12s %12s %12s %10s\n' "$seed" \
+           "${SLK[0]:-?}" "${SLK[1]:-?}" "${SLK[2]:-?}" "${TNS[0]:-?}"
+    echo "${SLK[0]:-?} $seed" >> "$RESULTS"
 done
 
 echo
+# This column has been misread twice, once because it was broken and once
+# because it was right. TNS is the SUM of negative slacks, so 0.000 against a
+# positive worst slack is not a missing value -- it is the statement that no
+# path is violated. A failing corner can never show 0.000, and |TNS| is always
+# at least |worst slack|, because the worst path is one of the terms. A value
+# this script could not extract prints as `?`, never as a number.
+echo "TNS = sum of negative slacks. 0.000 with positive slack means NO violated paths."
+
 BEST=$(sort -g -r "$RESULTS" | head -1)
 BEST_SLACK=$(echo "$BEST" | cut -d' ' -f1)
 BEST_SEED=$(echo "$BEST" | cut -d' ' -f2)
 
-echo "Best: seed $BEST_SEED at $BEST_SLACK ns (Slow 85C)"
+echo "Best: seed $BEST_SEED at $BEST_SLACK ns (${HOT_LABEL:-hot corner})"
 echo
 
 cp "$CLEAN" "$QSF"
@@ -146,7 +209,7 @@ cp "$CLEAN" "$QSF"
     echo "# PLACEMENT SEED"
     echo "#"
     echo "# Found by sweep_seed.sh over seeds ${FIRST}..${LAST}."
-    echo "# Slow 1200mV 85C worst setup slack: ${BEST_SLACK} ns"
+    echo "# ${HOT_LABEL:-hot corner} worst setup slack: ${BEST_SLACK} ns"
     echo "#"
     echo "# The clk_sys critical path is ~72% routing on a die at 1%"
     echo "# interconnect usage, so placement choice is worth more than"

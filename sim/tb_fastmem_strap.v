@@ -27,11 +27,12 @@ module tb_fastmem_strap;
     reg        reset   = 1'b1;
     reg  [3:0] ramsz_n = 4'b1111;
     reg        cfgin_n = 1'b0;                   // we are first in the chain
+    reg        dma_n   = 1'b1;                   // no Zorro master by default
     reg        as_n = 1'b1, uds_n = 1'b1, lds_n = 1'b1, rw = 1'b1;
     reg [23:1] a = 23'd0;
     reg [15:0] d_in = 16'd0;
 
-    wire        fm_space, cfgout_n, fm_dtack_n;
+    wire        fm_space, cfgout_n, fm_dtack_n, fm_ack_dma;
     wire [15:0] fm_dout;
     wire        fm_ac_access, fm_ac_oe, fm_ac_dtack_n;
     wire [3:0]  fm_ac_dout;
@@ -42,15 +43,17 @@ module tb_fastmem_strap;
 
     fastmem_zii fm (
         .clk(clk), .reset(reset), .ramsz_n(ramsz_n),
-        .cfgin_n(cfgin_n), .as_n(as_n), .uds_n(uds_n), .lds_n(lds_n),
+        .cfgin_n(cfgin_n), .as_n(as_n), .dma_n(dma_n),
+        .uds_n(uds_n), .lds_n(lds_n),
         .rw(rw), .a(a), .d_in(d_in),
         .fm_space(fm_space), .fm_dout(fm_dout), .fm_dtack_n(fm_dtack_n),
+        .fm_ack_dma(fm_ack_dma),
         .cfgout_n(cfgout_n),
         .fm_ac_access(fm_ac_access), .fm_ac_dout(fm_ac_dout),
         .fm_ac_oe(fm_ac_oe), .fm_ac_dtack_n(fm_ac_dtack_n),
         .req(req), .we(we), .saddr(saddr), .wdata(wdata),
         .byte_en(byte_en), .wr_valid(wr_valid),
-        .ack(1'b0), .ack_early(1'b0), .rdata_live(16'd0), .rdata(16'd0),
+        .ack(1'b0), .rdata(16'd0),
         .sdram_ready(1'b1),
         .maprom_load(1'b0), .maprom_active(1'b0)
     );
@@ -80,9 +83,23 @@ module tb_fastmem_strap;
         end
     endtask
 
+    // Same as ac_write but as a DMA cycle: CPU /AS stays HIGH throughout and
+    // dma_n goes low instead. Autoconfig must ignore it completely.
+    task ac_write_dma(input [7:0] regw, input [3:0] nib);
+        begin
+            @(negedge clk); a[8:1] <= regw; a[23:16] <= 8'hE8;
+                            rw <= 1'b0; d_in <= {nib, 12'h000};
+            @(negedge clk); dma_n <= 1'b0;          // master asserts /AS, not the CPU
+            @(negedge clk); uds_n <= 1'b0; lds_n <= 1'b0;
+            repeat (3) @(negedge clk);
+            dma_n <= 1'b1; uds_n <= 1'b1; lds_n <= 1'b1; rw <= 1'b1;
+            repeat (2) @(negedge clk);
+        end
+    endtask
+
     task do_reset(input [3:0] rn);
         begin
-            ramsz_n = rn; reset = 1'b1;
+            ramsz_n = rn; reset = 1'b1; dma_n = 1'b1;
             repeat (4) @(negedge clk);
             reset = 1'b0;
             repeat (2) @(negedge clk);
@@ -176,6 +193,25 @@ module tb_fastmem_strap;
         ac_write(8'h24, 4'h6);                  // 4 MB at $600000  -> slots 4-7
         chk(fm.addr_match == 8'b11110011,
             "split halves need not be adjacent");
+
+        // ---- A DMA CYCLE MUST NEVER REACH AUTOCONFIG ----------------------
+        // A Zorro master has no business in $E8xxxx. If a DMA cycle could reach
+        // the ladder it could shut the board up or reassign its base mid
+        // session, and the memory would vanish under a running OS. The memory
+        // window answers either cycle; autoconfig answers the CPU alone.
+        do_reset(4'b1111);
+        chk(fm.ac_state == OFFER_8M, "DMA test starts at 8 MB");
+        ac_write_dma(8'h26, 4'h0);          // master tries to shut us up
+        chk(fm.ac_state == OFFER_8M,
+            "DMA write to 0x26 does NOT walk the ladder");
+        chk(!fm.shutup, "DMA write to 0x26 does NOT shut the board up");
+        ac_write_dma(8'h24, 4'h2);          // master tries to assign a base
+        chk(fm.addr_match == 8'h00, "DMA write to 0x24 assigns no base");
+        chk(!fm.configured,          "DMA write to 0x24 does not configure");
+        // and the CPU can still configure normally afterwards
+        ac_write(8'h24, 4'h2);
+        chk(fm.configured && fm.addr_match == 8'hFF,
+            "CPU autoconfig still works after the DMA attempts");
 
         $display("");
         if (errors == 0)

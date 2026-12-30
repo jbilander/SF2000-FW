@@ -69,7 +69,7 @@
 //
 // Four FPGA balls sit directly on live Amiga bus lines through CBT channels
 // whose /OE is strapped to GND and can never be turned off -- T8 (/BR),
-// V12 (/BGACK), U12 (/BG), T6 (/DTACK) -- and a dozen more reach the backplane
+// V12 (/BGACK), U12 (/BG), U6 (/DTACK) -- and a dozen more reach the backplane
 // through U4 bank 1, including V8 (/CFGOUT), V10 (/INT2) and V11 (/BOSS).
 // Leaving them undeclared is safe ONLY because the project sets
 //
@@ -180,7 +180,12 @@ module main_top (
 
     // Cycle pass-through and interrupt acknowledge ---------------------------
     inout  wire AS_MB_3V3,    // T7   through U6 bank 1
-    input  wire DTACK_MB_3V3, // U6   the motherboard's answer
+    // Bidirectional from step 3b-ii's DMA support. READ to forward the
+    // motherboard's answer to our CPU; DRIVEN LOW, never high, to answer a
+    // Zorro master whose DMA lands in fast RAM. U6 channel 2's /OE is
+    // strapped to GND, so this ball is tied to the live Amiga /DTACK with no
+    // isolation and must be treated as open collector.
+    inout  wire DTACK_MB_3V3, // U6   the motherboard's answer
     output wire DTACK_CPU_3V3,// D17  straight to U10 pin 2, no buffer
     input  wire FC0_3V3,      // M17  function code; 111 = interrupt acknowledge
     input  wire FC1_3V3,      // M18
@@ -402,6 +407,35 @@ module main_top (
     // JP2 open reads high through R26 (10k to 3V3), so no internal pull-up is
     // needed -- and MAX 10 could not supply a pull-down here anyway.
     // -----------------------------------------------------------------------
+    // AS_MB AND dma_active, BOTH REGISTERED BEFORE THEY GATE ANYTHING.
+    //
+    // Two separate reasons, and the first is correctness, not speed:
+    //
+    //  * AS_MB is driven by a Zorro master on the 7 MHz grid, asynchronous to
+    //    clk_sys. Every other Amiga input in this file goes through two flops
+    //    -- sy_bgack, sy_bg68, sy_as_cpu, sy_vpa, sy_br, sy_bg, sy_reset. The
+    //    first version of the DMA support read the pad raw, which is a
+    //    metastability hazard on a signal that gates an SDRAM request.
+    //
+    //  * dma_active is `arbiter & arb_sane & ~bgack_q` inside bus_arbiter, so
+    //    reading it combinationally put THREE ARBITER REGISTERS in the path to
+    //    the SDRAM command pins: arbiter FF -> AND -> AS_MB pad -> cyc_n ->
+    //    fm_space -> fm_req_now -> req -> the controller's S_IDLE decode ->
+    //    RAS/CAS/WE, all inside one 5.820 ns clock. Measured at -0.951 with
+    //    arb_sane -> sdram_ras_n worst and twelve of twelve paths violated,
+    //    against a seed spread of 0.761 -- structural, not placement.
+    //
+    // The cost is two clk_sys, 11.64 ns, before a DMA cycle is recognised. The
+    // master's cycle is 139.68 ns, so that is 8% of it, and the address is
+    // valid before /AS falls exactly as it is for the CPU -- which is the same
+    // argument that justifies owns_r being registered inside fastmem_zii.
+    reg [1:0] sy_as_mb = 2'b11;
+    reg       dma_active_q = 1'b0;
+    always @(posedge clk_sys) begin
+        sy_as_mb     <= {sy_as_mb[0], AS_MB_3V3};
+        dma_active_q <= dma_active;
+    end
+
     reg [1:0] sy_as_cpu = 2'b11, sy_vpa = 2'b11;
     always @(posedge clk_sys) begin
         sy_as_cpu <= {sy_as_cpu[0], AS_CPU_3V3};
@@ -503,9 +537,36 @@ module main_top (
     //
     // These three are one-hot by construction, which matters: bus_buffers
     // resolves a multi-hot request to T_IDLE rather than picking a winner.
-    wire buf_fpga  = ~bus_owned | m68_drive_d | iack_addr | fm_sel_addr;
-    wire buf_write = ~buf_fpga & ~RW_3V3;
-    wire buf_read  = ~buf_fpga &  RW_3V3;
+    // DMA. dma_active comes from bus_arbiter; the master drives /AS on AS_MB,
+    // which we have released to Hi-Z because as_mb_oe requires bus_owned.
+    wire dma_cyc  = dma_active_q & ~sy_as_mb[1];
+    wire dma_ours = dma_cyc & fm_sel_addr;
+    wire dma_rd   = dma_ours &  RW_3V3;     // master READS our fast RAM
+    wire dma_wr   = dma_ours & ~RW_3V3;     // master WRITES our fast RAM
+
+    // THE TRANSCEIVER DIRECTION INVERTS FOR DMA, and getting this backwards
+    // silently corrupts every DMA transfer rather than failing cleanly.
+    //
+    // DATA_DIR high is A->B, which this file's pin table calls "card not
+    // driving Amiga". For the CPU, a READ brings data IN from the Amiga, so a
+    // read is A->B. For a bus master the far side is the other end of the
+    // transfer: the master READING our fast RAM means data must go OUT to the
+    // Amiga, which is B->A -- the direction a CPU WRITE uses. So:
+    //
+    //   master reads  us (RW=1)  data local -> Amiga   B->A   want_write
+    //   master writes us (RW=0)  data Amiga -> local   A->B   want_read
+    //
+    // Exactly opposite to the CPU column. Note this is not contention: on a
+    // DMA read the FPGA drives the local bus while U7's B side RECEIVES, so
+    // "U7 enabled" and "FPGA driving" coexist here, unlike the A->B case.
+    //
+    // Still one-hot in all four regimes: CPU (as before), DMA-not-ours (all
+    // off), DMA read, DMA write.
+    wire cpu_fpga  = m68_drive_d | iack_addr | fm_sel_addr;
+
+    wire buf_fpga  = bus_owned ?  cpu_fpga            : ~dma_ours;
+    wire buf_write = bus_owned ? (~cpu_fpga & ~RW_3V3) : dma_rd;
+    wire buf_read  = bus_owned ? (~cpu_fpga &  RW_3V3) : dma_wr;
     wire fpga_drive_ok, buf_busy;
 
     bus_buffers #(.DEAD(3)) u_buf (
@@ -534,13 +595,19 @@ module main_top (
     // term rather than a bare 16'hF000.
     wire fm_rd = fm_space & RW_3V3;
 
+    // `drive` is CPU-only (it requires bus_owned), which is right for the
+    // autovector, the 6800 replay and autoconfig -- all CPU cycles. The fast
+    // RAM read path is the one case that must also drive during DMA.
+    wire drive_dma = dma_rd & (~UDS_3V3 | ~LDS_3V3);
+    wire drive_fm  = drive | drive_dma;
+
     wire [15:0] d_bus_out = vec_d    ? {8'h00, avec}
                           : fm_ac_oe ? {fm_ac_dout, 12'h000}
                           : fm_space ? fm_dout
                           :            m68_data;
     wire [15:0] d_bus_oe  = vec_d       & drive & fpga_drive_ok ? 16'h00FF
                           : fm_ac_oe    & drive & fpga_drive_ok ? (16'hF000 & lanes)
-                          : fm_rd       & drive & fpga_drive_ok ? lanes
+                          : fm_rd    & drive_fm & fpga_drive_ok ? lanes
                           : m68_drive_d & drive & fpga_drive_ok ? lanes
                           :                                       16'h0000;
 
@@ -659,6 +726,22 @@ module main_top (
 
     assign DTACK_CPU_3V3 = (fwd_dtack ? DTACK_MB_3V3 : 1'b1) & ~(loc_ack & cpu_as);
 
+    // ANSWERING A ZORRO MASTER whose DMA lands in our fast RAM.
+    //
+    // OPEN COLLECTOR, NOT A DRIVER. /DTACK on the Amiga is wired-OR with a
+    // pull-up: Gary and every expansion board pull it low and release it, and
+    // two of them driving opposite levels is a short. U6 channel 2's /OE is
+    // strapped to GND, so this ball has NO isolation from the backplane at any
+    // time -- not during DMA, not during reset, not before configuration. So
+    // the only legal states are 0 and Hi-Z. Never 1. Rev 2B drove it the same
+    // way, with a constant 0 output and the OE carrying all the information.
+    //
+    // bus_owned is not in the condition because dma_cyc already implies it is
+    // not our bus: dma_active comes from the arbiter having seen BGACK, and
+    // AS_MB is released to Hi-Z whenever bus_owned is low, which is what lets
+    // us read the master's /AS off it in the first place.
+    assign DTACK_MB_3V3 = (dma_cyc & fm_ack_dma) ? 1'b0 : 1'bz;
+
     // Address/control FETs. RN7 pulls this up, so the board rests isolated and
     // closes only once the arbiter is running. Left closed during DMA on
     // purpose: it is how the FPGA snoops a master's address for fast RAM.
@@ -687,7 +770,7 @@ module main_top (
                          A11_3V3, A10_3V3, A9_3V3,  A8_3V3,  A7_3V3,  A6_3V3,
                          A5_3V3,  A4_3V3,  A3_3V3,  A2_3V3,  A1_3V3};
 
-    wire        fm_space, fm_dtack_n;
+    wire        fm_space, fm_dtack_n, fm_ack_dma;
     wire [15:0] fm_dout;
     wire        fm_ac_access, fm_ac_oe, fm_ac_dtack_n;
     wire [3:0]  fm_ac_dout;
@@ -707,6 +790,7 @@ module main_top (
 
         .cfgin_n      (CFGIN_3V3),
         .as_n         (AS_CPU_3V3),
+        .dma_n        (~dma_cyc),
         .uds_n        (UDS_3V3),
         .lds_n        (LDS_3V3),
         .rw           (RW_3V3),
@@ -715,6 +799,7 @@ module main_top (
 
         .fm_sel_addr  (fm_sel_addr),
         .fm_space     (fm_space),
+        .fm_ack_dma   (fm_ack_dma),
         .fm_dout      (fm_dout),
         .fm_dtack_n   (fm_dtack_n),
         .cfgout_n     (CFGOUT_3V3),
@@ -755,7 +840,32 @@ module main_top (
     wire [15:0] bist_wdata;
     wire [1:0]  bist_byte_en;
 
-    assign b_req      = bist_done ? fm_req      : bist_req;
+    // b_req IS AN OR, NOT A MUX -- the other five stay muxes. The request is
+    // the only one of the six where both sources are provably zero outside
+    // their own window, and it is the one on the critical path: at seed 7 the
+    // worst path was bstate.B_REQ -> b_req~0 -> b_req~1 -> always5~0 ->
+    // Selector43~2 -> Selector33~3 -> sdram_we_n, five levels with 1.70 ns
+    // spent in b_req alone. Dropping the mux stage removes one of the five.
+    //
+    // WHY IT IS SAFE, both directions:
+    //   * bist_req is cleared when the sweep ends (sdram_bist line 119) and is
+    //     low from then until the next power cycle.
+    //   * fastmem cannot request before the sweep finishes. fm_req_now needs
+    //     fm_space, which needs owns_r -- which needs `configured`, which needs
+    //     Kickstart to have run autoconfig. bus_arbiter holds the Amiga in
+    //     reset for 150 ms; the sweep takes about 3 ms. The CPU is not even
+    //     fetching yet. The DMA branch needs dma_active_q, which needs the
+    //     arbiter to have granted the bus, which likewise cannot happen during
+    //     the reset hold. So bstate never leaves B_IDLE before bist_done.
+    //
+    // This is the same ordering argument as the bist_done multicycle in
+    // SF2000.sdc, and it goes away with sdram_bist after bring-up.
+    //
+    // b_we DELIBERATELY STAYS A MUX: fastmem drives `we = ~rw`, which is high
+    // whenever the bus is doing a write, requested or not, so an OR there
+    // would corrupt BIST writes. Same for wdata/byte_en/addr -- sdram_bist
+    // holds its last swept address rather than clearing it.
+    assign b_req      = bist_req | fm_req;
     assign b_we       = bist_done ? fm_we       : bist_we;
     assign b_wr_valid = bist_done ? fm_wr_valid : bist_wr_valid;
     assign b_addr     = bist_done ? fm_addr     : bist_addr;
@@ -905,7 +1015,7 @@ module main_top (
     // carry everything main_top actually needs, and fm_sel_addr already
     // covers the $E8xxxx decode for AS_MB and the U7 request, so this is
     // parked rather than wired.
-                     dma_active, dma_capable, took_bus, running,
+                     dma_capable, took_bus, running,
                      arb_sane, relayed, master_took, cpu_present,
                      buf_busy, JP1, fm_ac_access};
     // verilator lint_on UNUSED

@@ -18,6 +18,23 @@
 module tb_sdram_sf2000;
 
     // ---- grid selection --------------------------------------------------
+    //
+    // CFG24X selects the SHIPPING configuration: 24x / CL3 / RD_PIPE 2, with
+    // the board's real I/O delays modelled. Without it this stays the 12x /
+    // CL2 regression it has always been. See the long note by the delay
+    // constants below for why the delays have to be here and cannot simply be
+    // compressed out as tb_dtack.v and tb_fastmem_dma.v do.
+`ifdef CFG24X
+ `ifdef NTSC
+    localparam real    HALF   = 2.910053;   // 171.818182 MHz = 24 x 7.159091
+    localparam real    PERIOD = 5.820106;
+    localparam integer CLK_HZ = 171_818_182;
+ `else
+    localparam real    HALF   = 2.936833;   // 170.250960 MHz = 24 x 7.093790
+    localparam real    PERIOD = 5.873665;
+    localparam integer CLK_HZ = 170_250_960;
+ `endif
+`else
 `ifdef NTSC
     localparam real    HALF   = 5.820106;   // 85.909091 MHz = 12 x 7.159091
     localparam real    PERIOD = 11.640212;
@@ -27,21 +44,42 @@ module tb_sdram_sf2000;
     localparam real    PERIOD = 11.747330;
     localparam integer CLK_HZ = 85_125_480;
 `endif
+`endif
 
 `ifdef ROW12
     localparam integer ROW_BITS = 12;       // 128 Mbit AS4C8M16SA
     localparam integer MAX_ROW  = 4095;
+    // 4096 rows in 64 ms -> one row every 15.625 us. The MODEL has to be told
+    // this: its default is 7812.5, the 8192-row figure, and leaving it there
+    // made all four PAL runs report "refresh interval exceeded 2x tREFI"
+    // against a guard that was half the size it should be. The design was
+    // never wrong -- main_top runs ROW_BITS=12 with the default T_REFI 2660,
+    // which is 15.5 us and correct for 4096 rows. tb_dtack.v passes 15625.0
+    // for the same reason.
+    localparam real    MODEL_REFI_NS = 15625.0;
+    localparam integer CTRL_T_REFI_24X = 2660;   // 2660 x 5.82 ns = 15.5 us
 `else
     localparam integer ROW_BITS = 13;       // 256 Mbit AS4C16M16SA
     localparam integer MAX_ROW  = 8191;
+    // 8192 rows in the same 64 ms, so everything halves.
+    localparam real    MODEL_REFI_NS = 7812.5;
+    localparam integer CTRL_T_REFI_24X = 1330;
 `endif
 
 `ifdef GRADE7
     localparam real T_RCD_NS = 21.0, T_RP_NS = 21.0, T_RFC_NS = 63.0;
+ `ifdef CFG24X
+    localparam real T_AC_DEF = 5.4;    // the CL=3 figure for the -7
+ `else
     localparam real T_AC_DEF = 6.0;    // CL=2. 5.4 is the CL=3 figure.
+ `endif
 `else
     localparam real T_RCD_NS = 18.0, T_RP_NS = 18.0, T_RFC_NS = 60.0;
+ `ifdef CFG24X
+    localparam real T_AC_DEF = 5.0;    // the CL=3 figure for the -6
+ `else
     localparam real T_AC_DEF = 6.0;    // CL=2. 5.0 is the CL=3 figure.
+ `endif
 `endif
 // Override to sweep the read data eye: -DT_AC_OVERRIDE=7.5 etc.
 `ifdef T_AC_OVERRIDE
@@ -61,16 +99,79 @@ module tb_sdram_sf2000;
     reg         clk = 0;
     always #(HALF) clk = ~clk;
 
+`ifdef CFG24X
+    // ---- 24x: the board's I/O delays are MODELLED, not compressed out ----
+    //
+    // tb_dtack.v and tb_fastmem_dma.v both subtract t_co from the clock
+    // phases, because they drive the SDRAM pins with zero delay. That is a
+    // fair simplification for what those benches measure, but it has one
+    // consequence: having removed roughly one period of flight time, they
+    // must also drop a pipeline stage, so they run RD_PIPE=1 and CANNOT say
+    // whether the shipping RD_PIPE=2 is right.
+    //
+    // Nothing else could say either. This bench checked read DATA but only at
+    // 12x / CL2; tb_dtack runs 24x / CL3 but only counts wait states and
+    // never compares a value. So RD_PIPE=2 rested entirely on arithmetic in
+    // SF2000.sdc. If it is off by one, every fast RAM read returns the
+    // PREVIOUS word, which during bring-up looks like faulty memory rather
+    // than like a pipe depth, and would cost days.
+    //
+    // The three delays below are the SDC's own figures, from the multicycle
+    // justification next to set_multicycle_path:
+    //
+    //   WRITE  "the data needs 5.428 ns to reach the pin", against a memory
+    //          clock edge "7.275 ns after it" -> 1.847 ns of setup, which is
+    //          what clears tIS of 1.5 ns.
+    //   READ   "clock-to-pin 5.156 + tAC + pad-to-register 1.708 = 12.9 ns,
+    //          i.e. 2.21 periods, so the capture is three edges away."
+    //
+    // Model those and RD_PIPE=2 is testable here with real data compares.
+    // MEASURED, not estimated. These come straight out of the split timing
+    // reports for the 10M04SCU324I7G build, all referred to the clk_sys
+    // launch edge at 0:
+    //
+    //   write report, path #1 (dq_oe -> DQ15):
+    //       data reaches the pin at           7.295 ns
+    //       latch edge + clock path at       11.824 ns   (7.275 + 4.549)
+    //       => setup 4.529 ns, which is the reported +2.889 slack plus the
+    //          1.5 ns tIS and the uncertainty. Self-consistent.
+    //
+    //   read report, path #1 (DQ9 -> rdata[9]):
+    //       iExt, memory clock to FPGA pin    4.800 ns
+    //       pad to capture register           1.666 ns
+    // A PLL phase scales with the period; a routing delay does not. Mixing
+    // the two up is what put a tIS violation into all four PAL runs and none
+    // of the NTSC ones: 11.824 is 450 degrees OF THE NTSC PERIOD plus the
+    // clock's 4.549 ns trip to the pin, and PAL's period is 53 ps longer.
+    localparam real T_CLK_PIN =  4.549; // PLL c0 output -> CLK_SDRAM pin
+    localparam real PHI_DEV   = PERIOD * 450.00 / 360.0 + T_CLK_PIN;
+    localparam real PHI_CAP   = PERIOD * 237.86 / 360.0;
+    localparam real T_CMD_PIN =  7.295; // command/address/write data -> pin
+    localparam real T_DQ_BACK =  1.666; // memory pin -> capture register
+
+    reg sclk_dev = 0;
+    initial begin
+        #(PHI_DEV);
+        forever #(HALF) sclk_dev = ~sclk_dev;
+    end
+    reg clk_cap_r = 0;
+    initial begin
+        #(PHI_CAP);
+        forever #(HALF) clk_cap_r = ~clk_cap_r;
+    end
+    wire clk_cap = clk_cap_r;
+`else
+    // ---- 12x: the original zero-delay arrangement, unchanged -------------
     // The clock the memory actually receives. On the board this is the PLL's
     // c0 at +218.57 degrees (7067 ps, 68 VCO taps), not an inversion of the
     // controller's clock -- see rtl/pll85.v. Override to sweep it:
     // -DPHASE_DEG=180 reproduces the old inversion, which is what every run
     // before timing closure tested, and 202.5 the first value that closed.
-`ifdef PHASE_DEG
+ `ifdef PHASE_DEG
     localparam real PHASE_DEG_V = `PHASE_DEG;
-`else
+ `else
     localparam real PHASE_DEG_V = 218.57;
-`endif
+ `endif
     localparam real SHIFT = PERIOD * PHASE_DEG_V / 360.0;
 
     reg         sclk_dev = 0;
@@ -78,6 +179,8 @@ module tb_sdram_sf2000;
         #(SHIFT);
         forever #(HALF) sclk_dev = ~sclk_dev;
     end
+    wire clk_cap = ~clk;
+`endif
 
     reg         reset = 1, req = 0, we = 0, wr_valid = 0;
     reg  [23:0] addr  = 0;
@@ -98,14 +201,25 @@ module tb_sdram_sf2000;
     sdram_ctrl #(
         .CLK_HZ    (CLK_HZ),
         .ROW_BITS  (ROW_BITS),
+`ifdef CFG24X
+        // THE SHIPPING SET. RD_PIPE 2 is the value under test here; it is the
+        // only place it is exercised against real data compares.
+        .CAS_LAT   (3),
+        .RD_PIPE   (2),
+        .T_RCD     (3),  .T_RP (3),  .T_RAS (7),  .T_RFC (10),
+        .T_REFI    (CTRL_T_REFI_24X),
+`else
         .CAS_LAT   (2),
         .RD_PIPE   (0),   // 12x: the whole round trip fits inside one period
         .T_RCD     (2),  .T_RP (2),  .T_RAS (5),  .T_RFC (6),
         .T_REFI    (640),
+`endif
         .T_INIT_US (1)            // shorten the 100 us power-up for sim only
     ) dut (
-        // ~clk reproduces the old `always @(negedge clk)` capture exactly.
-        .clk(clk), .clk_cap(~clk), .reset(reset),
+        // At 12x clk_cap is ~clk, which reproduces the old
+        // `always @(negedge clk)` capture exactly. At 24x it is the real
+        // 237.86 degree phase.
+        .clk(clk), .clk_cap(clk_cap), .reset(reset),
         .req(req), .we(we), .wr_valid(wr_valid), .addr(addr),
         .wdata(wdata), .byte_en(byte_en),
         .ack(ack), .ack_early(ack_early),
@@ -115,6 +229,70 @@ module tb_sdram_sf2000;
         .sdram_ras_n(sras), .sdram_cas_n(scas), .sdram_we_n(swe)
     );
 
+`ifdef CFG24X
+    // The memory sits behind the board's flight time, not on the FPGA's pins.
+    // Commands, address, DQM and write data all take T_CMD_PIN to arrive;
+    // read data takes T_DQ_BACK to come home. Direction on DQ is taken from
+    // the controller's own output enable, so the two drivers never overlap.
+    // TRANSPORT DELAY, NOT INERTIAL -- and this is the whole trick.
+    //
+    // `assign #(T) y = x;` is INERTIAL: any pulse narrower than T is filtered
+    // out completely. An SDRAM command is one clock wide, 5.820 ns, and
+    // T_CMD_PIN is 7.295 ns, so with a continuous assignment EVERY command
+    // vanished on the way to the memory and the model reported
+    // "0 ACT, 0 RD, 0 WR, 0 refreshes" while the controller happily believed
+    // it had initialised. A narrower delay only half-fixes it: at 5.428 ns
+    // the one-clock pulses just squeeze through and anything shorter still
+    // does not.
+    //
+    // An intra-assignment nonblocking delay schedules each event
+    // independently instead, which is transport behaviour and is what a PCB
+    // trace actually does. Verilator 5.54 honours both forms under --binary;
+    // only one of them is right here.
+    reg [12:0] m_a   = 13'h0000;
+    reg [1:0]  m_ba  = 2'b00;
+    reg [1:0]  m_dqm = 2'b11;
+    reg        m_cke = 1'b0;
+    reg        m_cs  = 1'b1;    // idle state is NOP: /CS high
+    reg        m_ras = 1'b1;
+    reg        m_cas = 1'b1;
+    reg        m_we  = 1'b1;
+    always @(sa)   m_a   <= #(T_CMD_PIN) sa;
+    always @(sba)  m_ba  <= #(T_CMD_PIN) sba;
+    always @(sdqm) m_dqm <= #(T_CMD_PIN) sdqm;
+    always @(scke) m_cke <= #(T_CMD_PIN) scke;
+    always @(scs)  m_cs  <= #(T_CMD_PIN) scs;
+    always @(sras) m_ras <= #(T_CMD_PIN) sras;
+    always @(scas) m_cas <= #(T_CMD_PIN) scas;
+    always @(swe)  m_we  <= #(T_CMD_PIN) swe;
+
+    // DQ, both directions. Direction comes from the controller's own output
+    // enable so the two drivers can never overlap: the return path is held
+    // at Z whenever the FPGA is driving.
+    reg [15:0] dq_out_d = 16'h0000;
+    reg        dq_oe_d  = 1'b0;
+    always @(dut.dq_out) dq_out_d <= #(T_CMD_PIN) dut.dq_out;
+    always @(dut.dq_oe)  dq_oe_d  <= #(T_CMD_PIN) dut.dq_oe;
+
+    wire [15:0] dq_mem = dq_oe_d ? dq_out_d : 16'hzzzz;
+
+    reg [15:0] dq_back = 16'hzzzz;
+    always @(dq_mem) dq_back <= #(T_DQ_BACK) dq_mem;
+    assign dq = dut.dq_oe ? 16'hzzzz : dq_back;
+
+    sdram_model_checked #(
+        .CAS_LAT  (3),
+        .T_RCD_NS (T_RCD_NS),
+        .T_RP_NS  (T_RP_NS),
+        .T_RFC_NS (T_RFC_NS),
+        .T_AC_NS  (T_AC_NS),
+        .T_REFI_NS(MODEL_REFI_NS)
+    ) sdram (
+        .clk(sclk_dev), .cke(m_cke), .cs_n(m_cs), .ras_n(m_ras),
+        .cas_n(m_cas), .we_n(m_we), .a(m_a), .ba(m_ba), .dq(dq_mem),
+        .dqm(m_dqm)
+    );
+`else
     sdram_model_checked #(
         .CAS_LAT  (2),
         .T_RCD_NS (T_RCD_NS),
@@ -130,6 +308,7 @@ module tb_sdram_sf2000;
         .clk(sclk_dev), .cke(scke), .cs_n(scs), .ras_n(sras), .cas_n(scas),
         .we_n(swe), .a(sa), .ba(sba), .dq(dq), .dqm(sdqm)
     );
+`endif
 
     // ---- bookkeeping -----------------------------------------------------
     integer errors = 0, cnt = 0, t0, lat;

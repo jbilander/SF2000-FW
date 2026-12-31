@@ -372,6 +372,82 @@ module sdram_ctrl #(
     localparam [7:0] REF_DEFER = 8'd64;
     reg  [7:0] ref_defer = 8'd0;
     wire       ref_urgent = (ref_defer >= REF_DEFER);
+
+    // ---- REGISTERED REFRESH-GO: why `req` is not allowed near a command ----
+    //
+    // THE PROBLEM THIS SOLVES. With MapROM wired in, ten paths violated setup
+    // at the Slow 100C corner, every one of them ending at sdram_we_n or
+    // sdram_cas_n, and every one of them starting at a register in fastmem_zii
+    // (owns_r -0.599, mr_win_r -0.563, dma_space_r -0.410, bstate.B_REQ
+    // -0.322, bstate.B_IDLE -0.120) or at sdram_bist|req (-0.108). The worst
+    // was 5 logic levels and 5.667 ns of data delay against a 5.820 ns period,
+    // of which 3.790 ns -- 67% -- was interconnect, including ONE hop of
+    // 1.726 ns from LCCOMB_X9_Y7 to LCCOMB_X1_Y2.
+    //
+    // That hop is not congestion: the router reported 3% average interconnect
+    // usage. It is geometry. fastmem's registers sit at X14_Y7, pulled there
+    // by the 68000 address and data pins; sdram_we_n is pinned at X0_Y2
+    // because that is where the SDRAM's WE pin is. Fourteen columns apart,
+    // with five LUTs strung along the crossing and no flop anywhere in it.
+    //
+    // WHY `req` WAS ON THAT PATH AT ALL, WHICH IS THE WHOLE POINT. `req`
+    // appears in exactly three places in this module:
+    //
+    //   * S_IDLE's launch branch -- issues NO command. It latches cur_bank,
+    //     cur_row, cur_col, cur_we, hit, bank_open and ras_ok and moves to
+    //     S_DECIDE, which is where the command is actually produced, from
+    //     registers. That is the pipelined dispatch S_DECIDE documents.
+    //   * S_ACK_WAIT -- drives `state` only.
+    //   * The refresh condition below, which DOES call set_cmd(CMD_PRECHG)
+    //     and set_cmd(CMD_REFRESH).
+    //
+    // So `req` never reached a command output through a CPU access. It reached
+    // it only through the refresh decision -- and CMD_REFRESH is 4'b0001, so
+    // that single branch is also where the sdram_cas_n group came from.
+    //
+    // Registering the decision therefore breaks the die crossing with a flop,
+    // exactly as an input pipeline stage on `req` would, EXCEPT that the extra
+    // clock lands on refresh instead of on the access. Access latency is
+    // untouched, because the launch branch was never producing a command.
+    // The chain owns_r -> fm_space -> b_req now ends at ref_go's D input,
+    // which the fitter may place beside fastmem, and ref_go -> command decode
+    // -> pad stays inside sdram_ctrl beside the pins.
+    //
+    // WHY THE DEFERRAL IS FREE. ref_defer already tolerates REF_DEFER = 64
+    // clocks of deferral against one refresh per T_REFI = 2660, and the
+    // retention window is 64 ms. One more clock is 5.82 ns on a 15.5 us
+    // interval: 0.04%.
+    //
+    // WHAT IT COSTS, STATED HONESTLY. The condition now sees a one-clock-stale
+    // `req`. If a refresh falls due in precisely the clock a request arrives,
+    // the old code deferred the refresh and this starts it, so that access
+    // eats precharge + tRFC -- the 22-CPU-clock outlier the comment in S_IDLE
+    // describes. The difference is scope: that used to happen whenever a
+    // refresh fell due mid-cycle, and now only when the two coincide in one
+    // clock out of 2660.
+    //
+    // MEASURED, tb_dtack -GDTACK_SRC=2, 406 accesses including the 400-access
+    // refresh-collision sweep:
+    //
+    //              before        after
+    //   wait states   694          694
+    //   worst case      5            5
+    //   average     1.709        1.709
+    //   per case    w hit 1, r hit 2, r miss 3, w miss 4  -- all unchanged
+    //
+    // Byte-identical. MUTATION CHECK, because an identical result can also
+    // mean the change did nothing: forcing `ref_go <= 1'b0` (refresh never
+    // fires) gives 682 / 4 / 1.680, so the bench is sensitive to refresh
+    // activity and this flop is really in the netlist.
+    //
+    // WHAT THAT MEASUREMENT DOES NOT PROVE. 163 us of simulation is about 10
+    // refresh intervals, and the collision window is one clock in 2660, so
+    // the bench almost certainly never hit the stale-req case. The claim it
+    // supports is that the COMMON path is unchanged. The rare case is bounded
+    // by argument, not by measurement: its penalty is precharge + tRFC, which
+    // is exactly what the pre-deferral code paid on EVERY refresh, and it can
+    // occur at most once per refresh interval.
+    reg ref_go = 1'b0;
     reg [12:0] open_row [0:3];
     reg [3:0]  row_open;          // bit b = bank b has an open row
     reg [3:0]  ras_timer [0:3];   // per-bank tRAS since activate (saturating)
@@ -462,6 +538,7 @@ module sdram_ctrl #(
             timer       <= 4'd0;
             refresh_timer <= {REFW{1'b0}};
             refresh_due <= 1'b0;
+            ref_go      <= 1'b0;
             init_done   <= 1'b0;
             row_open    <= 4'b0000;
             for (b=0;b<4;b=b+1) begin open_row[b] <= 13'd0; ras_timer[b] <= 4'd0; end
@@ -494,6 +571,12 @@ module sdram_ctrl #(
             end
             if (refresh_due && ref_defer < 8'hFF) ref_defer <= ref_defer + 8'd1;
             if (!refresh_due)                     ref_defer <= 8'd0;
+
+            // The refresh decision, one clock early. See the declaration for
+            // why this flop exists. It is overridden inside S_IDLE's refresh
+            // branch so it cannot fire twice -- a later nonblocking assignment
+            // in the same block wins, which is how refresh_due is handled too.
+            ref_go <= refresh_due && (!req || ref_urgent);
 
             case (state)
             // ---------------- INIT ----------------
@@ -539,7 +622,7 @@ module sdram_ctrl #(
                 sdram_dqm <= 2'b11;
                 if (timer != 0) begin
                     timer <= timer - 1'b1;
-                end else if (refresh_due && (!req || ref_urgent)) begin
+                end else if (ref_go) begin
                     // A pending CPU access now takes priority over refresh.
                     // Previously refresh_due was tested BEFORE req, so a
                     // refresh falling due while the 68000 was mid-cycle
@@ -548,6 +631,23 @@ module sdram_ctrl #(
                     // outliers. Refresh has enormous slack (one per 640
                     // clocks against a 64 ms window), so deferring it by up
                     // to REF_DEFER clocks costs nothing and is bounded.
+                    //
+                    // THE CONDITION IS NOW A REGISTER, not `refresh_due &&
+                    // (!req || ref_urgent)` read live. That is what keeps
+                    // `req` -- and therefore every fastmem_zii register behind
+                    // it -- out of this branch's set_cmd calls and off the
+                    // path to sdram_we_n and sdram_cas_n. The declaration of
+                    // ref_go has the full reasoning and the slack figures.
+                    //
+                    // Clearing ref_go here is what stops a second refresh:
+                    // refresh_due is still high while this branch evaluates,
+                    // so the blanket `ref_go <= refresh_due && ...` above
+                    // would re-arm it for one more clock. State has already
+                    // moved to S_REF_PRE/S_REFRESH by then and tRFC is 10
+                    // clocks, so it could not actually fire -- but relying on
+                    // another state's timer for correctness here would be a
+                    // trap for whoever edits S_REFRESH next.
+                    ref_go      <= 1'b0;
                     refresh_due <= 1'b0;
                     ref_defer   <= 8'd0;
                     // must close all rows before refresh

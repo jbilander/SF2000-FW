@@ -336,3 +336,117 @@ if {[get_collection_size $bist_done_reg] > 0} {
     set_multicycle_path -setup 2 -from $bist_done_reg
     set_multicycle_path -hold  1 -from $bist_done_reg
 }
+
+# ---------------------------------------------------------------------------
+# MAPROM CONTROL REGISTER -- bootrom_zii|mr_ctrl[1:0]
+#
+# WHY THIS IS HONEST
+#
+# mr_ctrl is {active, load}. It is written ONLY at bootrom_zii.v:443, from
+# d_in[1:0], and only when a bus cycle hits the control register at window
+# +$F008 carrying the $5A key in the high byte. It is cleared at 441 by reset.
+# Nothing else in the design touches it. In a machine's whole life it changes
+# about twice: the maprom CLI tool writes $5A01 (LOAD), copies the ROM, then
+# writes $5A02 (ACTIVE).
+#
+# The argument is the 68000 bus protocol, not a claim about software:
+#
+#   * mr_ctrl can only change as the RESULT of a completed bus cycle.
+#   * Any access that can OBSERVE the change -- a maprom-window read or write
+#     -- is a DIFFERENT bus cycle. 68000 cycles are strictly serial; the CPU
+#     cannot enter S0 of the next cycle until the current one reaches S7.
+#   * The shortest possible 68000 bus cycle is 4 clock periods. At CLKCPU =
+#     42.955 MHz that is 93.12 ns, and clk_sys is 5.820 ns, so there are at
+#     least 16 clk_sys between mr_ctrl changing and anything downstream of it
+#     being sampled against a real access.
+#
+# So -setup 2 is 8x conservative against the worst case the protocol permits,
+# and the real figure is larger again: a bus master cannot write mr_ctrl at
+# all, and arbitration (BR -> BG -> BGACK) is many clocks on its own. At reset
+# the margin is 150 ms, because bus_arbiter holds the Amiga in reset while
+# mr_ctrl is already cleared.
+#
+# Two rather than false_path, for the same reason as bist_done above: it keeps
+# a BOUNDED check. If anyone ever drives mr_ctrl from something that moves per
+# access, this is 2x optimistic instead of infinitely so.
+#
+# SCOPE is -from mr_ctrl only. Its entire fanout is
+#   maprom_load/maprom_active -> fastmem_zii|mr_space -> fm_space,
+#                                fm_sel_addr, dma_space_r
+#   mr_ctrl                   -> bootrom_zii|status_q  (the $F000 read-back,
+#                                which the CLI tool reads in a LATER cycle)
+# None of that carries per-access data.
+#
+# NOT RELAXED, deliberately: fm_space also depends on owns_r, mr_win_r, as_n
+# and dma_space_r, every one of which changes per access and reaches the same
+# sdram_we_n endpoint. Those paths stay fully constrained. Only paths LAUNCHED
+# by mr_ctrl are relaxed.
+#
+# WHY THE GUARD FAILS LOUDLY HERE, UNLIKE THE BIST ONE
+#
+# bist_done's guard is silent because sdram_bist is meant to be deleted after
+# bring-up, and the exception should disappear with it. This one is LOAD
+# BEARING: the design misses setup without it. A hardcoded instance path would
+# match nothing after a module rename and silently stop applying, and timing
+# would fail again with no indication why. So the register is matched by a
+# wildcard, and an empty collection is reported as a critical warning rather
+# than passed over.
+#
+# THE WILDCARD HAS ALREADY EARNED ITS KEEP, though not visibly in this repo:
+# the module was called turbomem_zii while it was being brought up, and became
+# bootrom_zii before its first commit. mr_ctrl kept its name deliberately, and
+# `*|mr_ctrl[*]` went on matching across that rename with no edit here. Keep it
+# that way -- do not "tidy" it into bootrom_zii:u_bootrom.
+# ---------------------------------------------------------------------------
+set mr_ctrl_reg [get_registers {*|mr_ctrl[*]}]
+if {[get_collection_size $mr_ctrl_reg] > 0} {
+    set_multicycle_path -setup 2 -from $mr_ctrl_reg
+    set_multicycle_path -hold  1 -from $mr_ctrl_reg
+} else {
+    # No square brackets in this string. get_registers takes its pattern in
+    # BRACES, where Tcl does not substitute, but inside a QUOTED string [*]
+    # would be command substitution and Tcl would try to run a command named
+    # `*`. The message therefore names the register in words.
+    post_message -type critical_warning "SDC: no register matched the mr_ctrl pattern -- the maprom multicycle did NOT apply. If bootrom_zii was renamed, update the get_registers pattern above; the design needs this exception to close setup."
+}
+
+# ---------------------------------------------------------------------------
+# SDRAM INIT COMPLETE -- sdram_ctrl|init_done
+#
+# WHY THIS IS HONEST
+#
+# init_done is written in exactly two places: cleared by reset at
+# sdram_ctrl.v:521, and set at 596 when the power-up sequence (precharge-all,
+# the two refreshes, LOAD MODE REGISTER) finishes. It never clears again for
+# the life of the power cycle. It gates the refresh interval timer (529) and
+# drives `ready` (500).
+#
+# At the single instant it rises:
+#   * the 100 us power-up wait plus the init sequence has run;
+#   * bus_arbiter is still holding the Amiga in reset -- T_RESET is 150 ms --
+#     so the CPU is not running and there is no access to disturb;
+#   * sdram_ctrl is by construction between the init sequence and its first
+#     real access.
+#
+# This is the same argument as sdram_bist|done above, and -setup 2 for the
+# same reason: BOUNDED, so that if anyone ever makes init_done dynamic this
+# is 2x optimistic rather than infinitely so.
+#
+# SCOPE is -from init_done only. It was the one path in the Slow 100C
+# violation list (-0.260 to sdram_we_n) that did NOT come through `req`, and
+# so was not fixed by registering the refresh decision in sdram_ctrl.
+#
+# NOT RELAXED: everything else reaching sdram_we_n and sdram_cas_n. Those now
+# launch from the ref_go register or from S_DECIDE's registered dispatch, and
+# they carry per-access data.
+#
+# Unlike the BIST exceptions this one does NOT go away after bring-up --
+# init_done is part of the shipping controller.
+# ---------------------------------------------------------------------------
+set init_done_reg [get_registers {*|init_done}]
+if {[get_collection_size $init_done_reg] > 0} {
+    set_multicycle_path -setup 2 -from $init_done_reg
+    set_multicycle_path -hold  1 -from $init_done_reg
+} else {
+    post_message -type critical_warning "SDC: no register matched the init_done pattern -- that multicycle did NOT apply. The design needs it to close setup."
+}

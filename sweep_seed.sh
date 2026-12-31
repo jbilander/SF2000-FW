@@ -71,6 +71,34 @@ LAST="${2:-16}"
 [ -f "$QSF" ] || { echo "ERROR: $QSF not found -- run this from the project root."; exit 1; }
 
 #------------------------------------------------------------------------------
+# PIN ASSIGNMENTS MUST SURVIVE THE SWEEP.
+#
+# On 30 Dec a device change through the Quartus GUI silently deleted every
+# set_location_assignment from the .qsf. The sweep still ran, still reported
+# plausible per-seed numbers, and the full compile that followed placed the
+# 7 MHz clock input on K8 instead of K12 and scattered DQ9..DQ13 to the far
+# side of the die. That bitstream could not have worked on the board, and
+# nothing in this script said a word about it.
+#
+# The Fitter does say something -- Critical Warning 169085, "No exact pin
+# location assignment(s) for N pins of N total pins" -- so the sweep now
+# refuses to run rather than produce numbers for a pinout that is not the
+# board's.
+#------------------------------------------------------------------------------
+PINS_EXPECTED="${PINS_EXPECTED:-160}"
+PINS_FOUND=$(grep -c '^set_location_assignment' "$QSF" || true)
+if [ "$PINS_FOUND" -lt "$PINS_EXPECTED" ]; then
+    echo "ERROR: $QSF has $PINS_FOUND location assignments, expected $PINS_EXPECTED."
+    echo "       The pinout has been lost -- restore it before sweeping:"
+    echo "           git checkout $QSF"
+    echo "       then re-apply DEVICE and the junction temperatures BY HAND."
+    echo "       (Set PINS_EXPECTED=$PINS_FOUND to override if this is intended.)"
+    exit 1
+fi
+echo "Pin assignments: $PINS_FOUND (expected at least $PINS_EXPECTED)"
+
+
+#------------------------------------------------------------------------------
 # Locate the Quartus binaries.
 #------------------------------------------------------------------------------
 QUARTUS_BIN="${QUARTUS_BIN:-}"
@@ -129,6 +157,19 @@ for seed in $(seq "$FIRST" "$LAST"); do
         printf '%-6s %10s  (fitter failed, see %s)\n' "$seed" "FAIL" "$LOG"
         continue
     fi
+    # A fit that lost the pinout is not a data point, it is a trap: the
+    # numbers look ordinary and the bitstream is unusable. Stop at the first
+    # one rather than finishing the sweep and reporting a "best" seed.
+    if grep -q '169085' "$LOG"; then
+        echo ""
+        echo "ERROR: seed $seed fitted with NO pin location assignments."
+        echo "       $(grep -m1 '169085' "$LOG" | sed 's/^[[:space:]]*//')"
+        echo "       The .qsf had $PINS_FOUND location assignments at the start of"
+        echo "       this run, so they were dropped during it -- check whether"
+        echo "       Quartus is open and rewriting the file."
+        exit 1
+    fi
+
     "$QUARTUS_BIN/quartus_sta" "$PROJECT" -c "$REVISION" >> "$LOG" 2>&1
 
     # CORNER NAMES ARE NOT HARDCODED, and must never be again. They are a

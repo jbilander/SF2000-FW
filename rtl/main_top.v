@@ -177,6 +177,22 @@ module main_top (
     input  wire RW_3V3,       // C18
     input  wire JP2,          // R10  closed (low) = generate E; 10k to 3V3 (R26)
     input  wire JP1,          // G1   7 MHz / turbo; parked, turbo not built yet
+    input  wire JP3,          // V10  closed (low) = mapROM from U9; 10k to 3V3 (R27)
+
+    // U9 / RP2354A SPI bus ---------------------------------------------------
+    // SCLK, MOSI and SS_W25Q16 are INOUT because J15 lets an external
+    // programmer drive them. PROG_DET (10k pulldown R23, so active HIGH) says
+    // one is attached and spi_port releases those three. SS_RP2354 stays a
+    // plain output and is driven HIGH throughout: it has no pull-up anywhere
+    // in the BOM, so releasing it would let it float low and hand the
+    // programmer's traffic to the RP2354A as well.
+    inout  wire SCLK,         // B17
+    inout  wire MOSI,         // C17  IO0
+    input  wire MISO,         // B18  IO1
+    inout  wire SS_W25Q16,    // B16
+    output wire SS_RP2354,    // A17
+    input  wire PROG_DET,     // D12  high = programmer on J15
+    input  wire IRQ_RP2354,   // D13  parked until the RP2354A link exists
 
     // Cycle pass-through and interrupt acknowledge ---------------------------
     inout  wire AS_MB_3V3,    // T7   through U6 bank 1
@@ -375,7 +391,13 @@ module main_top (
     );
 
     // Open collector: drive low or release, never drive high.
-    assign RST_3V3  = reset_n_oe ? reset_n_out : 1'bz;
+    // RESET IS HELD WHILE THE LOADER RUNS. A 1 MB image plus its read-back is
+    // about 116 ms against bus_arbiter's 150 ms window, leaving roughly 31 ms
+    // -- too little to race a fixed timer. Gating here releases reset at
+    // max(150 ms, loader finished) instead, and bus_arbiter is left alone.
+    wire rst_n_out_eff = reset_n_out & ~ld_busy;
+    wire rst_n_oe_eff  = reset_n_oe  | ld_busy;
+    assign RST_3V3  = rst_n_oe_eff ? rst_n_out_eff : 1'bz;
     assign HLT_3V3  = hlt_n_oe   ? hlt_n_out   : 1'bz;
     assign BR_3V3   = br_n_oe    ? br_n_out    : 1'bz;
     assign BG_3V3   = bg_n_oe    ? bg_n_out    : 1'bz;
@@ -798,6 +820,23 @@ module main_top (
     wire        fm_cfgout_n;        // fastmem -> bootrom, no longer the pin
     wire        maprom_load, maprom_active;
 
+    // ---- U9 boot ROM loader ------------------------------------------------
+    wire        spi_sel_flash, spi_tx_start, spi_rx_valid, spi_busy;
+    wire [7:0]  spi_tx_byte, spi_rx_byte, spi_clk_div;
+    wire        spi_sclk, spi_mosi, spi_ss_flash_n, spi_bus_oe;
+    wire        ld_req, ld_we, ld_wr_valid, ld_busy, ld_done, ld_ok;
+    wire [23:0] ld_addr;
+    wire [15:0] ld_wdata;
+    wire [1:0]  ld_byte_en;
+    wire [2:0]  ld_fail_code;
+
+    // One-shot from the loader's success, so it SETS mr_ctrl[1] rather than
+    // holding it. A level would pin mapROM on for ever and the maprom CLI
+    // tool could never turn it off before a reflash.
+    reg  ld_done_q = 1'b0;
+    always @(posedge clk_sys) ld_done_q <= ld_done;
+    wire ld_set_active = ld_done & ~ld_done_q & ld_ok;
+
     wire        fm_space, fm_dtack_n, fm_ack_dma;
     wire [15:0] fm_dout;
     wire        fm_ac_access, fm_ac_oe, fm_ac_dtack_n;
@@ -909,6 +948,7 @@ module main_top (
         .br_configured (br_configured),
         .maprom_load   (maprom_load),
         .maprom_active (maprom_active),
+        .set_active    (ld_set_active),
         .br_sel_addr   (br_sel_addr)
     );
 
@@ -952,12 +992,107 @@ module main_top (
     // whenever the bus is doing a write, requested or not, so an OR there
     // would corrupt BIST writes. Same for wdata/byte_en/addr -- sdram_bist
     // holds its last swept address rather than clearing it.
-    assign b_req      = bist_req | fm_req;
-    assign b_we       = bist_done ? fm_we       : bist_we;
-    assign b_wr_valid = bist_done ? fm_wr_valid : bist_wr_valid;
-    assign b_addr     = bist_done ? fm_addr     : bist_addr;
-    assign b_wdata    = bist_done ? fm_wdata    : bist_wdata;
-    assign b_byte_en  = bist_done ? fm_byte_en  : bist_byte_en;
+    spi_port u_spi (
+        .clk(clk_sys), .reset(sys_reset),
+        .clk_div(spi_clk_div),
+        .sel_flash(spi_sel_flash), .sel_rp(1'b0),
+        .tx_byte(spi_tx_byte), .tx_start(spi_tx_start),
+        .rx_byte(spi_rx_byte), .rx_valid(spi_rx_valid), .busy(spi_busy),
+        .sclk(spi_sclk), .mosi(spi_mosi), .miso(MISO),
+        .ss_flash_n(spi_ss_flash_n), .ss_rp_n(SS_RP2354),
+        .prog_det(PROG_DET), .bus_oe(spi_bus_oe)
+    );
+
+    // Released to an external programmer when PROG_DET is high. SS_RP2354 is
+    // driven by spi_port directly and is deliberately NOT in this list.
+    assign SCLK      = spi_bus_oe ? spi_sclk       : 1'bz;
+    assign MOSI      = spi_bus_oe ? spi_mosi       : 1'bz;
+    assign SS_W25Q16 = spi_bus_oe ? spi_ss_flash_n : 1'bz;
+
+    // THE clk_cap -> clk_sys CROSSING, owned here rather than inside the
+    // loader. sdram_ctrl captures rdata on clk_cap (240 deg), so a clk_sys flop
+    // fed from it has a 1.94 ns window, not a period. Inside rom_loader the
+    // equivalent flop was dragged toward run_sum and word32 -- rdata at X3_Y0,
+    // the flop at X7_Y3, 1.008 ns of route, -0.147 ns.
+    //
+    // Here it has one input and one output, so nothing competes for its
+    // placement and the fitter is free to sit it beside the DQ pads. Everything
+    // downstream is clk_sys to clk_sys with a full period.
+    //
+    // Unconditional on purpose: an enable would put a mux in front of the flop,
+    // which is what sdram_ctrl.v:268 warns about for rdata itself. The loader
+    // reads it in S_VF_ACC, the cycle after ack, which is when it is valid.
+    reg [15:0] sd_rdata_q = 16'h0000;
+    always @(posedge clk_sys) sd_rdata_q <= sd_rdata;
+
+    rom_loader u_loader (
+        .clk(clk_sys), .reset(sys_reset),
+        .enable(~JP3),                    // R27 pulls up; fitted = low = on
+        .sdram_ready(sd_ready), .prog_det(PROG_DET),
+        .spi_sel_flash(spi_sel_flash), .spi_tx_byte(spi_tx_byte),
+        .spi_tx_start(spi_tx_start), .spi_rx_byte(spi_rx_byte),
+        .spi_rx_valid(spi_rx_valid), .spi_busy(spi_busy),
+        .spi_clk_div(spi_clk_div),
+        .sd_req(ld_req), .sd_we(ld_we), .sd_wr_valid(ld_wr_valid),
+        .sd_addr(ld_addr), .sd_wdata(ld_wdata), .sd_byte_en(ld_byte_en),
+        .sd_ack(sd_ack), .sd_rdata_q (sd_rdata_q),
+        .ld_busy(ld_busy), .ld_done(ld_done), .ld_ok(ld_ok),
+        .ld_fail_code(ld_fail_code)
+    );
+
+    // THE LOADER IS A THIRD REQUESTER, and b_req stays an OR for the same
+    // reason it already was: the three are mutually exclusive in TIME, not by
+    // construction. sdram_bist finishes before sd_ready, the loader runs from
+    // sd_ready until ld_busy drops, and fastmem cannot request until
+    // `configured`, which needs Kickstart to have run autoconfig -- and the
+    // loader holds the Amiga in reset until it is done. The five data-side
+    // muxes gain ld_busy as a top-level selector, which costs one level on
+    // paths that had +6.023 ns (reads) and +2.889 ns (writes) of margin.
+    // ---- PRE-BOOT PORT: sdram_bist and rom_loader merge BEHIND A REGISTER
+    //
+    // The first version made the loader a third input to each data mux, so
+    // b_addr became a 3-to-1. On a four-input LCCOMB that is irreducibly TWO
+    // levels, and it cost 0.357 ns on fastmem|saddr_r[9] -> sdram_ctrl|hit
+    // (the row compare, already the 8th-worst path at +0.526) plus 0.260 ns on
+    // ld_busy -> hit, because the selector sits on the same path.
+    //
+    // Merging the two pre-boot requesters FIRST and registering the result
+    // puts fastmem's mux back to 2-to-1 with a registered select -- three
+    // inputs, one LUT, exactly the depth it had when the design closed at
+    // +0.344. The extra clock lands on BIST and the loader, which are a
+    // 3 ms sweep and a 50-100 ms copy; neither can tell.
+    //
+    // preboot_q is registered as well, so ld_busy and bist_done leave the
+    // fastmem path entirely rather than being its mux select.
+    //
+    // req is registered WITH the data. Leaving it combinational while the
+    // address was a clock behind would let sdram_ctrl latch a request against
+    // a stale address. Holding req one clock past its drop is harmless --
+    // S_ACK_WAIT already waits for !req before returning to S_IDLE.
+    reg        pre_req_q   = 1'b0;
+    reg        pre_we_q    = 1'b0;
+    reg        pre_wv_q    = 1'b0;
+    reg [23:0] pre_addr_q  = 24'd0;
+    reg [15:0] pre_wdata_q = 16'd0;
+    reg [1:0]  pre_be_q    = 2'b11;
+    reg        preboot_q   = 1'b1;
+
+    always @(posedge clk_sys) begin
+        pre_req_q   <= ld_busy ? ld_req      : bist_req;
+        pre_we_q    <= ld_busy ? ld_we       : bist_we;
+        pre_wv_q    <= ld_busy ? ld_wr_valid : bist_wr_valid;
+        pre_addr_q  <= ld_busy ? ld_addr     : bist_addr;
+        pre_wdata_q <= ld_busy ? ld_wdata    : bist_wdata;
+        pre_be_q    <= ld_busy ? ld_byte_en  : bist_byte_en;
+        preboot_q   <= ~bist_done | ld_busy;
+    end
+
+    assign b_req      = pre_req_q | fm_req;
+    assign b_we       = preboot_q ? pre_we_q    : fm_we;
+    assign b_wr_valid = preboot_q ? pre_wv_q    : fm_wr_valid;
+    assign b_addr     = preboot_q ? pre_addr_q  : fm_addr;
+    assign b_wdata    = preboot_q ? pre_wdata_q : fm_wdata;
+    assign b_byte_en  = preboot_q ? pre_be_q    : fm_byte_en;
 
     sdram_ctrl #(
         .CLK_HZ   (170_250_960),  // PAL. NTSC is 171_818_182; only T_INIT_US
@@ -1090,6 +1225,15 @@ module main_top (
     // and tri-state AS_MB and VMA when it drops. None of those exist until the
     // bus interface lands, so it is parked here -- milestone 3 step 3.
     wire _unused = &{1'b0, sdram_a12_nc, bist_running, bist_fail_addr, bist_fail_got,
+                     // IRQ_RP2354 (D13) is parked until the RP2354A link
+                     // exists; declared so the pin assignment is not ignored.
+                     IRQ_RP2354,
+                     // ld_fail_code says WHY the loader gave up: 1 magic
+                     // (a blank U9 reads FF), 2 length, 3 stream checksum,
+                     // 4 read-back through the shadow, 5 programmer attached.
+                     // Nothing reads it yet -- it wants a status register, or
+                     // a JTAG probe during bring-up.
+                     ld_fail_code,
                      // bootrom status outputs, kept for bring-up visibility:
                      // br_active would isolate the CBTs on a ROM cycle, which is
                      // unnecessary while the window is CPU-only; br_base and

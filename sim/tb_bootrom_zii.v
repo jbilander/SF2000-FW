@@ -54,6 +54,12 @@ integer i;
 
 always #(CLK_NS/2.0) clk = ~clk;
 
+
+// rom_loader pulses this for one clock when a verified image is in the
+// shadow. It SETS mr_ctrl[1]; it does not hold maprom_active, so software
+// can still clear it -- which is what the test below actually checks.
+reg set_active = 1'b0;
+
 bootrom_zii #(
     .MFG_ID   (16'h144A),
     .PROD_ID  (8'd14),
@@ -72,7 +78,7 @@ bootrom_zii #(
     .br_ac_oe (br_ac_oe), .br_ac_dtack_n (br_ac_dtack_n),
     .cfgout_n (cfgout_n), .br_base (br_base),
     .br_configured (br_configured),
-    .maprom_load (mr_load), .maprom_active (mr_active)
+    .maprom_load (mr_load), .maprom_active (mr_active), .set_active (set_active)
 );
 
 // A SECOND board downstream of the first, so the bench exercises the actual
@@ -104,7 +110,7 @@ bootrom_zii #(
     .br_ac_oe (tm2_ac_oe), .br_ac_dtack_n (tm2_ac_dtack_n),
     .cfgout_n (cfgout2_n), .br_base (tm2_base),
     .br_configured (tm2_configured),
-    .maprom_load (), .maprom_active ()
+    .maprom_load (), .maprom_active (), .set_active (1'b0)
 );
 
 // What base64_top's core_iedb mux, int_dtack_lo and int_space do, in
@@ -468,6 +474,27 @@ initial begin
     check("active only",          {30'd0, mr_active, mr_load}, 32'd2);
     bus_write({8'h00, 8'hE9, 4'hF, 8'd0, 3'b100}, 16'h5A00);   // off
     check("cleared",              {30'd0, mr_active, mr_load}, 32'd0);
+
+    // ---- rom_loader's set_active -------------------------------------------
+    // It is a SET, not a level, and this is the test that says why: after the
+    // loader has mapped an image, software must still be able to turn mapROM
+    // OFF -- the maprom CLI tool does exactly that before a reflash. Driving
+    // maprom_active from ld_ok directly would pin it on for the rest of the
+    // power cycle and that call would silently do nothing.
+    @(posedge clk); set_active = 1'b1;
+    @(posedge clk); set_active = 1'b0;
+    repeat (2) @(posedge clk);
+    check("set_active maps the shadow", {30'd0, mr_active, mr_load}, 32'd2);
+
+    bus_write({8'h00, 8'hE9, 4'hF, 8'd0, 3'b100}, 16'h5A00);   // off
+    check("software can still clear it", {30'd0, mr_active, mr_load}, 32'd0);
+
+    // And it must not disturb load, which the loader never sets.
+    @(posedge clk); set_active = 1'b1;
+    @(posedge clk); set_active = 1'b0;
+    repeat (2) @(posedge clk);
+    check("load bit untouched", {31'd0, mr_load}, 32'd0);
+    bus_write({8'h00, 8'hE9, 4'hF, 8'd0, 3'b100}, 16'h5A00);
 
     bus_read({8'h00, 8'hE9, 3'b001, 12'd0}, w);
     check("ROM at +\$2000 intact", {16'd0, w}, {16'd0, gold[0]});

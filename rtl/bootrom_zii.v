@@ -214,6 +214,17 @@ module bootrom_zii #(
     // ---- mapROM control, to fastmem_zii ----
     output wire        maprom_load,
     output wire        maprom_active,
+    // rom_loader pulses this for one clock when an image has been copied into
+    // the shadow AND verified by reading it back. It SETS mr_ctrl[1] rather
+    // than driving maprom_active directly: a level would pin mapROM on for
+    // ever and the maprom CLI tool could never clear it before a reflash.
+    //
+    // It is also why this is here rather than an OR in main_top. maprom_active
+    // feeds fastmem's mr_space, which is mr_win_r & rw & active & load --
+    // exactly four inputs and one LCCOMB. A fifth makes it two levels, and
+    // that is the level whose removal took the design from ten violated paths
+    // to +0.344 ns. Setting the register costs nothing.
+    input  wire        set_active,
 
     // ADDRESS-ONLY window decode, the counterpart of fastmem_zii's
     // fm_sel_addr. main_top needs to know "this address is ours" independently
@@ -440,7 +451,9 @@ always @(posedge clk) begin
     if (reset)
         mr_ctrl <= 2'b00;
     else if (ctrl_stb && (d_in[15:8] == MAPROM_KEY))
-        mr_ctrl <= d_in[1:0];
+        mr_ctrl <= d_in[1:0];          // a CPU write always wins
+    else if (set_active)
+        mr_ctrl[1] <= 1'b1;            // loader verified the image
 end
 
 // ---------------------------------------------------------------------------

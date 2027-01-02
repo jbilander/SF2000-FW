@@ -338,76 +338,72 @@ if {[get_collection_size $bist_done_reg] > 0} {
 }
 
 # ---------------------------------------------------------------------------
-# MAPROM CONTROL REGISTER -- bootrom_zii|mr_ctrl[1:0]
+# MAPROM ENABLE -- rom_loader|ld_done and rom_loader|ld_ok
 #
-# WHY THIS IS HONEST
+# THIS REPLACES THE mr_ctrl EXCEPTION, because mr_ctrl no longer exists. The
+# control register and its board were removed: JP3 is the mapROM switch now,
+# and main_top ties maprom_active = ld_done & ld_ok with maprom_load hard 0.
+# The ENDPOINT is unchanged -- these still reach fastmem_zii|mr_space and on to
+# sdram_we_n -- so the exception was retargeted rather than dropped.
 #
-# mr_ctrl is {active, load}. It is written ONLY at bootrom_zii.v:443, from
-# d_in[1:0], and only when a bus cycle hits the control register at window
-# +$F008 carrying the $5A key in the high byte. It is cleared at 441 by reset.
-# Nothing else in the design touches it. In a machine's whole life it changes
-# about twice: the maprom CLI tool writes $5A01 (LOAD), copies the ROM, then
-# writes $5A02 (ACTIVE).
+# WHY THIS IS HONEST, AND WHY IT IS A STRONGER ARGUMENT THAN mr_ctrl'S
 #
-# The argument is the 68000 bus protocol, not a claim about software:
+# mr_ctrl justified itself on 68000 bus-cycle serialisation: the register could
+# only change as the result of a completed cycle, and any access able to
+# observe the change was necessarily a later cycle, at least 16 clk_sys away.
+# That was sound but it reasoned about the protocol.
 #
-#   * mr_ctrl can only change as the RESULT of a completed bus cycle.
-#   * Any access that can OBSERVE the change -- a maprom-window read or write
-#     -- is a DIFFERENT bus cycle. 68000 cycles are strictly serial; the CPU
-#     cannot enter S0 of the next cycle until the current one reaches S7.
-#   * The shortest possible 68000 bus cycle is 4 clock periods. At CLKCPU =
-#     42.955 MHz that is 93.12 ns, and clk_sys is 5.820 ns, so there are at
-#     least 16 clk_sys between mr_ctrl changing and anything downstream of it
-#     being sampled against a real access.
+# ld_done and ld_ok need no such reasoning. They are set ONCE, together, in
+# rom_loader's S_FINISH, and cleared only by reset. Nothing else writes them.
+# And while the loader is running, main_top holds the Amiga in reset:
 #
-# So -setup 2 is 8x conservative against the worst case the protocol permits,
-# and the real figure is larger again: a bus master cannot write mr_ctrl at
-# all, and arbitration (BR -> BG -> BGACK) is many clocks on its own. At reset
-# the margin is 150 ms, because bus_arbiter holds the Amiga in reset while
-# mr_ctrl is already cleared.
+#     rst_n_out_eff = reset_n_out & ~ld_busy
 #
-# Two rather than false_path, for the same reason as bist_done above: it keeps
-# a BOUNDED check. If anyone ever drives mr_ctrl from something that moves per
-# access, this is 2x optimistic instead of infinitely so.
+# so the CPU is not executing a bus cycle when they change. There is no access
+# that can observe the transition, rather than merely no access that can
+# observe it soon enough. After the load they never move again.
 #
-# SCOPE is -from mr_ctrl only. Its entire fanout is
-#   maprom_load/maprom_active -> fastmem_zii|mr_space -> fm_space,
-#                                fm_sel_addr, dma_space_r
-#   mr_ctrl                   -> bootrom_zii|status_q  (the $F000 read-back,
-#                                which the CLI tool reads in a LATER cycle)
-# None of that carries per-access data.
+# Two rather than false_path, for the same reason as bist_done and as mr_ctrl
+# before it: it keeps a BOUNDED check. If anyone ever drives maprom_active
+# from something that moves per access, this is 2x optimistic instead of
+# infinitely so.
+#
+# SCOPE is -from these two registers only. Their fanout into the memory decode
+# is maprom_active -> fastmem_zii|mr_space -> fm_space, fm_sel_addr,
+# dma_space_r. maprom_load is a constant 0 now, so mr_space folds from
+#     mr_win_r && ((rw & maprom_active) | (~rw & maprom_load))
+# to mr_win_r && rw && maprom_active -- one input fewer than when the mr_ctrl
+# exception was written.
 #
 # NOT RELAXED, deliberately: fm_space also depends on owns_r, mr_win_r, as_n
 # and dma_space_r, every one of which changes per access and reaches the same
 # sdram_we_n endpoint. Those paths stay fully constrained. Only paths LAUNCHED
-# by mr_ctrl are relaxed.
+# by ld_done/ld_ok are relaxed.
 #
-# WHY THE GUARD FAILS LOUDLY HERE, UNLIKE THE BIST ONE
+# ld_done ALSO feeds rom_loader's own state machine, which is not quasi-static.
+# That is fine: -from relaxes paths launched by these registers, and inside the
+# loader everything they reach settles in the many idle clocks between one SPI
+# byte and the next. The loader has no path anywhere near 5.820 ns.
 #
-# bist_done's guard is silent because sdram_bist is meant to be deleted after
-# bring-up, and the exception should disappear with it. This one is LOAD
-# BEARING: the design misses setup without it. A hardcoded instance path would
-# match nothing after a module rename and silently stop applying, and timing
-# would fail again with no indication why. So the register is matched by a
-# wildcard, and an empty collection is reported as a critical warning rather
-# than passed over.
+# WHY THE GUARD FAILS LOUDLY
 #
-# THE WILDCARD HAS ALREADY EARNED ITS KEEP, though not visibly in this repo:
-# the module was called turbomem_zii while it was being brought up, and became
-# bootrom_zii before its first commit. mr_ctrl kept its name deliberately, and
-# `*|mr_ctrl[*]` went on matching across that rename with no edit here. Keep it
-# that way -- do not "tidy" it into bootrom_zii:u_bootrom.
+# The mr_ctrl version was load bearing -- the design missed setup without it --
+# and this one inherits the same endpoint, so assume it still is until a build
+# says otherwise. A hardcoded instance path would match nothing after a module
+# rename and silently stop applying, and timing would fail again with no
+# indication why. The wildcard has already survived three renames of the module
+# that used to hold the old register (turbomem_zii -> bootrom_zii ->
+# sfctrl_zii -> gone). Keep it a wildcard.
 # ---------------------------------------------------------------------------
-set mr_ctrl_reg [get_registers {*|mr_ctrl[*]}]
-if {[get_collection_size $mr_ctrl_reg] > 0} {
-    set_multicycle_path -setup 2 -from $mr_ctrl_reg
-    set_multicycle_path -hold  1 -from $mr_ctrl_reg
+set mr_en_reg [get_registers {*|ld_done} ]
+set mr_ok_reg [get_registers {*|ld_ok} ]
+if {[get_collection_size $mr_en_reg] > 0 && [get_collection_size $mr_ok_reg] > 0} {
+    set_multicycle_path -setup 2 -from $mr_en_reg
+    set_multicycle_path -hold  1 -from $mr_en_reg
+    set_multicycle_path -setup 2 -from $mr_ok_reg
+    set_multicycle_path -hold  1 -from $mr_ok_reg
 } else {
-    # No square brackets in this string. get_registers takes its pattern in
-    # BRACES, where Tcl does not substitute, but inside a QUOTED string [*]
-    # would be command substitution and Tcl would try to run a command named
-    # `*`. The message therefore names the register in words.
-    post_message -type critical_warning "SDC: no register matched the mr_ctrl pattern -- the maprom multicycle did NOT apply. If bootrom_zii was renamed, update the get_registers pattern above; the design needs this exception to close setup."
+    post_message -type critical_warning "SDC: ld_done/ld_ok did not both match -- the mapROM multicycle did NOT apply. If rom_loader was renamed or those outputs were, update the get_registers patterns above; this exception replaced the old mr_ctrl one and is assumed load bearing."
 }
 
 # ---------------------------------------------------------------------------

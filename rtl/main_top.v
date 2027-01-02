@@ -623,22 +623,13 @@ module main_top (
     wire drive_dma = dma_rd & (~UDS_3V3 | ~LDS_3V3);
     wire drive_fm  = drive | drive_dma;
 
-    // bootrom is CPU-ONLY: no Zorro master has any business in a 64 KB
-    // autoconfig ROM window, so these use `drive` rather than `drive_fm`. Only
-    // the fast RAM read path needs to drive during DMA.
-    wire br_rd = br_space & RW_3V3;
-
     wire [15:0] d_bus_out = vec_d    ? {8'h00, avec}
                           : fm_ac_oe ? {fm_ac_dout, 12'h000}
-                          : br_ac_oe ? {br_ac_dout, 12'h000}
                           : fm_space ? fm_dout
-                          : br_space ? br_dout
                           :            m68_data;
     wire [15:0] d_bus_oe  = vec_d       & drive & fpga_drive_ok ? 16'h00FF
                           : fm_ac_oe    & drive & fpga_drive_ok ? (16'hF000 & lanes)
-                          : br_ac_oe    & drive & fpga_drive_ok ? (16'hF000 & lanes)
                           : fm_rd    & drive_fm & fpga_drive_ok ? lanes
-                          : br_rd       & drive & fpga_drive_ok ? lanes
                           : m68_drive_d & drive & fpga_drive_ok ? lanes
                           :                                       16'h0000;
 
@@ -713,8 +704,7 @@ module main_top (
     // the transceiver request and this share one address-only decode.
     // fm_sel_addr covers the fast RAM window AND the autoconfig space, and is
     // likewise address-only -- which is what this comment is asking for.
-    wire as_mb_out   = AS_CPU_3V3 | iack_addr | m68_as_release | fm_sel_addr
-                                 | br_sel_addr;
+    wire as_mb_out   = AS_CPU_3V3 | iack_addr | m68_as_release | fm_sel_addr;
 
     // Released as soon as our own CPU grants the bus, NOT when we get around
     // to observing BGACK. sy_bgack is two clocks of synchroniser behind the
@@ -746,17 +736,9 @@ module main_top (
     wire fm_ready  = fm_drives ? fpga_drive_ok : 1'b1;
     wire fm_ack    = (~fm_dtack_n | ~fm_ac_dtack_n) & fm_ready;
 
-    // Same shape for bootrom, and for the same reason: a ROM read or an
-    // autoconfig read needs the transceiver pointing our way before DTACK can
-    // go out, but an autoconfig WRITE needs no data from us and gating it on
-    // fpga_drive_ok would hang the CPU on every one.
-    wire br_drives = br_rd | br_ac_oe;
-    wire br_ready  = br_drives ? fpga_drive_ok : 1'b1;
-    wire br_ack    = (~br_dtack_n | ~br_ac_dtack_n) & br_ready;
-
     wire loc_ack   = (iack_ack & fpga_drive_ok) | (m68_ack & m68_data_ready)
-                   | fm_ack | br_ack;
-    wire fwd_dtack = bus_owned & ~iack & ~m68_busy & ~fm_sel_addr & ~br_sel_addr;
+                   | fm_ack;
+    wire fwd_dtack = bus_owned & ~iack & ~m68_busy & ~fm_sel_addr;
 
     // A 6800 WRITE needs no data from us, so only a READ waits for the U7
     // handoff. Gating on fpga_drive_ok alone -- which is what I suggested in
@@ -810,15 +792,31 @@ module main_top (
                          A11_3V3, A10_3V3, A9_3V3,  A8_3V3,  A7_3V3,  A6_3V3,
                          A5_3V3,  A4_3V3,  A3_3V3,  A2_3V3,  A1_3V3};
 
-    // bootrom_zii: the third board in the CFGIN/CFGOUT chain.
-    wire        br_space, br_dtack_n, br_sel_addr, br_active;
-    wire [15:0] br_dout;
-    wire        br_ac_access, br_ac_oe, br_ac_dtack_n;
-    wire [3:0]  br_ac_dout;
-    wire [7:0]  br_base;
-    wire        br_configured;
-    wire        fm_cfgout_n;        // fastmem -> bootrom, no longer the pin
-    wire        maprom_load, maprom_active;
+    // ---- mapROM control, now entirely in hardware -------------------------
+    // THERE IS NO CONTROL REGISTER AND NO CLI TOOL. JP3 decides whether the
+    // loader runs at all, and the loader's own verified result decides whether
+    // the shadow answers. Open JP3, reboot, and mapROM is simply not applied --
+    // which is all the register's one remaining bit was for. fastmem_zii is
+    // now the only board in the chain, so its CFGOUT goes straight to the pin.
+    //
+    // ld_done and ld_ok are LATCHING outputs: they go high together in the
+    // loader's S_FINISH and stay there until reset. This is a level that holds
+    // for the power cycle, not a pulse that needed a flop behind it -- which is
+    // why dropping the register costs nothing here.
+    wire maprom_active = ld_done & ld_ok;
+
+    // PERMANENT WRITE PROTECT. maprom_load was the Amiga-side write enable for
+    // the shadow, for the software mapROM path that copied the motherboard ROM
+    // in through the $F80000 window. The loader has never needed it: it writes
+    // the shadow through the pre-boot port into sdram_ctrl, not through
+    // fastmem's mr_space. Tied low the shadow ignores Amiga writes exactly like
+    // real ROM (fastmem_zii.v:377), and no stray write can unprotect it.
+    //
+    // It also shortens the path it feeds:
+    //     mr_space = mr_win_r && ((rw & maprom_active) | (~rw & maprom_load))
+    // folds to mr_win_r && rw && maprom_active -- three inputs where there were
+    // four, on the compare that feeds fastmem's window decode.
+    wire maprom_load = 1'b0;
 
     // ---- U9 boot ROM loader ------------------------------------------------
     wire        spi_sel_flash, spi_tx_start, spi_rx_valid, spi_busy;
@@ -833,9 +831,9 @@ module main_top (
     // One-shot from the loader's success, so it SETS mr_ctrl[1] rather than
     // holding it. A level would pin mapROM on for ever and the maprom CLI
     // tool could never turn it off before a reflash.
-    reg  ld_done_q = 1'b0;
-    always @(posedge clk_sys) ld_done_q <= ld_done;
-    wire ld_set_active = ld_done & ~ld_done_q & ld_ok;
+    // (ld_set_active and its edge detector went with the control register: a
+    // register needed a one-clock SET so software could clear it afterwards,
+    // and nothing can write it now. maprom_active is the level, declared above.)
 
     wire        fm_space, fm_dtack_n, fm_ack_dma;
     wire [15:0] fm_dout;
@@ -869,7 +867,7 @@ module main_top (
         .fm_ack_dma   (fm_ack_dma),
         .fm_dout      (fm_dout),
         .fm_dtack_n   (fm_dtack_n),
-        .cfgout_n     (fm_cfgout_n),
+        .cfgout_n     (CFGOUT_3V3),    // sole board: straight to the pin
 
         .fm_ac_access (fm_ac_access),
         .fm_ac_dout   (fm_ac_dout),
@@ -886,72 +884,14 @@ module main_top (
         .rdata        (sd_rdata),
         .sdram_ready  (sd_ready),
 
-        // Driven by bootrom_zii's keyed control register at window +$F008.
-        // Both bits clear at reset, so a machine that never writes there sees
-        // the banks behave exactly like real ROM.
+        // Both tied in hardware now -- see the note above their declarations.
+        // maprom_active is the loader's verified result; maprom_load is 0, so
+        // the shadow is write-protected from the Amiga side for good.
         .maprom_load  (maprom_load),
         .maprom_active(maprom_active)
     );
 
     // -----------------------------------------------------------------------
-    // bootrom_zii -- the third board in the chain
-    //
-    //     CFGIN pin -> fastmem_zii -> bootrom_zii -> CFGOUT pin
-    //
-    // A 64 KB Zorro II I/O board whose only job today is to carry the mapROM
-    // control register. It is a whole autoconfig board for two registers
-    // because that is how the CLI tool finds it: maprom.c walks the ConfigDev
-    // list for this MFG/PROD pair and writes $5A01/$5A02 to base+$F008. There
-    // is no fixed address to hardcode on a Zorro II machine.
-    //
-    // DIAG_EN IS LEFT AT ITS DEFAULT OF 0, deliberately. With ERTF_DIAGVALID
-    // set, Kickstart follows er_InitDiagVec and executes the ROM image, and
-    // base64's image, now rtl/bootrom.mem, calls AddMemList() on $08000000 -- 16 MB that
-    // exists there because fx68k drives A31-A24 and does not exist here at all.
-    // mapROM needs no DiagPoint, so the flag stays off until an image built
-    // for this board exists. That is also when the SD driver ROM arrives and
-    // genuinely wants DiagPoint.
-    //
-    // ROM_AWID is 12 as ported, which is about 8 of the 10M04's 21 M9K blocks
-    // for a 227-word image. Trim it against a real fitter report, not a guess.
-    bootrom_zii #(
-        .ROM_FILE  ("rtl/bootrom.mem"),
-        .MFG_ID    (16'h144A),
-        .PROD_ID   (8'd14),
-        .SERIAL    (32'd0),
-        .DIAG_EN   (1'b0),
-        .ROM_AWID  (12),
-        .STATUS_EN (1'b1)        // MUST stay 1: the $F000 page is where the
-                                 // mapROM register at +$F008 lives.
-    ) u_bootrom (
-        .clk           (clk_sys),
-        .reset         (sys_reset),
-        .cfgin_n       (fm_cfgout_n),   // behind fastmem in the chain
-        .as_n          (AS_CPU_3V3),
-        .uds_n         (UDS_3V3),
-        .lds_n         (LDS_3V3),
-        .rw            (RW_3V3),
-        .a             (a_bus),
-        .d_in          (d_bus_in),
-        .status_i      (64'd0),         // hook for bring-up counters; the four
-                                        // words at +$F000 read as zero for now
-        .br_space      (br_space),
-        .br_dout       (br_dout),
-        .br_dtack_n    (br_dtack_n),
-        .br_active     (br_active),
-        .br_ac_access  (br_ac_access),
-        .br_ac_dout    (br_ac_dout),
-        .br_ac_oe      (br_ac_oe),
-        .br_ac_dtack_n (br_ac_dtack_n),
-        .cfgout_n      (CFGOUT_3V3),    // end of the chain, out to the pin
-        .br_base       (br_base),
-        .br_configured (br_configured),
-        .maprom_load   (maprom_load),
-        .maprom_active (maprom_active),
-        .set_active    (ld_set_active),
-        .br_sel_addr   (br_sel_addr)
-    );
-
     // -----------------------------------------------------------------------
     // Who owns the SDRAM port
     //
@@ -1231,16 +1171,11 @@ module main_top (
                      // ld_fail_code says WHY the loader gave up: 1 magic
                      // (a blank U9 reads FF), 2 length, 3 stream checksum,
                      // 4 read-back through the shadow, 5 programmer attached.
-                     // Nothing reads it yet -- it wants a status register, or
-                     // a JTAG probe during bring-up.
+                     // Nothing reads it yet, and with the register window gone
+                     // there is nowhere for it to be read FROM: it wants a JTAG
+                     // probe during bring-up, or whatever register block
+                     // sfflash eventually needs for the SPI port.
                      ld_fail_code,
-                     // bootrom status outputs, kept for bring-up visibility:
-                     // br_active would isolate the CBTs on a ROM cycle, which is
-                     // unnecessary while the window is CPU-only; br_base and
-                     // br_configured are for a future status page; br_ac_access is
-                     // subsumed by br_ac_oe and br_ac_dtack_n, exactly as
-                     // fm_ac_access is.
-                     br_active, br_base, br_configured, br_ac_access,
                      bist_fail_want, phase, phase_zero,
     //
     // m68_ack was unparked in 3b-i and is gated there, as the note that used

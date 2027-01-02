@@ -80,11 +80,36 @@ module tb_rom_loader;
     localparam [2:0] FAIL_NONE  = 3'd0, FAIL_MAGIC  = 3'd1, FAIL_LENGTH = 3'd2,
                      FAIL_STREAM= 3'd3, FAIL_SHADOW = 3'd4, FAIL_PROG   = 3'd5;
 
-    // Mirrors main_top's crossing register. The loader no longer captures
-    // sd_rdata itself, so the bench has to provide the same pipeline stage --
-    // otherwise it would be verifying a module the design does not instantiate.
-    reg [15:0] sd_rdata_q = 16'h0000;
-    always @(posedge clk) sd_rdata_q <= sd_rdata;
+    // Mirrors main_top's crossing register, which is now TWO stages. The loader
+    // no longer captures sd_rdata itself, so the bench has to provide the same
+    // pipeline -- otherwise it would be verifying a module the design does not
+    // instantiate. Two stages, not one, because the single flop could not be
+    // both at the DQ pads (for the 1.94 ns clk_cap hop) and beside run_sum, and
+    // lost the hop that had no slack to give. S_VF_DLY absorbs the extra cycle.
+    //
+    // This depth is LOAD BEARING for the test: with one stage here and two in
+    // main_top the loader would read a word one cycle early, which after the
+    // rot scramble below is noise, and every checksum test would fail.
+    // Stage 1 is GATED BY ack, exactly as main_top gates it. That gate is what
+    // makes SF2000.sdc's -setup 2 on this crossing honest: an ack-gated flop
+    // does not latch on the next clk_sys edge, so the relationship really is
+    // 11640 - 3880 = 7760 ps and not 1940.
+    //
+    // BE CLEAR ABOUT WHAT THIS BENCH CAN AND CANNOT SHOW. It cannot show the
+    // gate is needed: in the bench ack and the valid word land on the same
+    // edge, so a gated and an ungated flop both capture the right word, and a
+    // mutant that drops the gate behaves identically through S_VF_ACC. The
+    // gate's correctness is a TIMING argument, carried by the SDC comment, not
+    // a simulation result.
+    //
+    // What it can show is the PROPERTY the exception leans on -- that the
+    // capture register holds between acks -- which is checked below.
+    reg [15:0] sd_rdata_cap = 16'h0000;
+    reg [15:0] sd_rdata_q   = 16'h0000;
+    always @(posedge clk) begin
+        if (sd_ack) sd_rdata_cap <= sd_rdata;
+        sd_rdata_q <= sd_rdata_cap;
+    end
 
     rom_loader #(
         .SHADOW_BASE (SHADOW),
@@ -173,6 +198,32 @@ module tb_rom_loader;
         // trust. Anything that depends on sd_rdata persisting now reads noise.
         if (!(sd_req && !sd_ack && ack_cnt == ack_dly && !sd_we))
             sd_rdata <= rot;
+    end
+
+    // ---- the crossing register must HOLD between acks ----------------------
+    // SF2000.sdc gives rdata -> sd_rdata_cap two periods on the grounds that an
+    // ack-gated flop does not latch on the next clk_sys edge. If that flop ever
+    // moves while ack is low it is latching every cycle after all, the window
+    // really is 1940 ps, and the exception is hiding a violation rather than
+    // describing one. Checked continuously, not at a point: the bench's rot
+    // scrambler drives sd_rdata every non-ack cycle, so an ungated flop would
+    // trip this within a cycle or two of the first read.
+    // The guard is ack of the PREVIOUS cycle, not this one. A change seen at
+    // this edge happened at the edge BEFORE it, which is the one ack gated --
+    // comparing against the current ack flags every legitimate ack-cycle load
+    // as a violation, which is exactly what the first version of this check did
+    // (5 false failures on a correct design).
+    reg [15:0] cap_prev   = 16'h0000;
+    reg        ack_prev   = 1'b0;
+    integer    cap_errors = 0;
+    always @(posedge clk) begin
+        cap_prev <= sd_rdata_cap;
+        ack_prev <= sd_ack;
+        if (!reset && !ack_prev && sd_rdata_cap !== cap_prev && cap_errors < 5) begin
+            $display("FAIL: sd_rdata_cap moved while ack was low (%04h -> %04h) t=%0t",
+                     cap_prev, sd_rdata_cap, $time);
+            cap_errors = cap_errors + 1;
+        end
     end
 
     // ---- SPI activity watchdog, for the PROG_DET case ----------------------
@@ -391,11 +442,12 @@ module tb_rom_loader;
         repeat (4) @(negedge clk);
 
         $display("");
-        if (errors == 0 && u_flash.errors == 0)
+        if (errors == 0 && u_flash.errors == 0 && cap_errors == 0)
             $display("tb_rom_loader: ALL PASS (%0d checks)", checks);
         else
-            $display("tb_rom_loader: === %0d error(s) === (%0d checks, %0d from the flash model)",
-                     errors + u_flash.errors, checks, u_flash.errors);
+            $display("tb_rom_loader: === %0d error(s) === (%0d checks, %0d from the flash model, %0d from the crossing hold check)",
+                     errors + u_flash.errors + cap_errors, checks,
+                     u_flash.errors, cap_errors);
         $finish;
     end
 

@@ -138,7 +138,10 @@ module tb_fastmem_dma;
         .req(fm_req), .we(fm_we), .saddr(fm_addr), .wdata(fm_wdata),
         .byte_en(fm_byte_en), .wr_valid(fm_wr_valid),
         .ack(sd_ack), .rdata(sd_rdata), .sdram_ready(sd_ready),
-        .maprom_load(1'b0), .maprom_active(1'b0)
+        .maprom_load(1'b0), .maprom_active(1'b0),
+        // OVL is inert here: with maprom_active low the window never answers.
+        // tb_fastmem_maprom is where the overlay is actually exercised.
+        .rst_amiga(1'b0)
     );
 
     //----------------------------------------------------- controller + memory

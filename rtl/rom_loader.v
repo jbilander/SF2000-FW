@@ -125,7 +125,12 @@ module rom_loader #(
                      S_BNK_NEXT = 5'd9,  S_VF_REQ   = 5'd10, S_VF_WAIT  = 5'd11,
                      S_VF_NEXT  = 5'd12, S_FINISH   = 5'd13,
                      S_VF_ACC   = 5'd14, S_BNK_CHK  = 5'd15,
-                     S_VF_CHK   = 5'd16;
+                     S_VF_CHK   = 5'd16,
+                     // One settle cycle for the parent's SECOND crossing
+                     // stage. main_top captures rdata into sd_rdata_cap and
+                     // then into sd_rdata_q, so the word the ack cycle carried
+                     // is in sd_rdata_q one cycle later than it used to be.
+                     S_VF_DLY   = 5'd17;
 
     reg [4:0]  state = S_IDLE;
 
@@ -488,11 +493,19 @@ module rom_loader #(
 
                 S_VF_WAIT: if (sd_ack) begin
                     sd_req <= 1'b0;
-                    state  <= S_VF_ACC;
+                    state  <= S_VF_DLY;
                 end
 
+                // sd_rdata_cap has the word now; sd_rdata_q gets it on the next
+                // edge. Burning a cycle here is what buys the parent's capture
+                // flop the freedom to sit at the DQ pads -- see the crossing
+                // comment in main_top.v. Do NOT collapse this back into
+                // S_VF_WAIT: that puts the 1.94 ns hop and the long haul to
+                // run_sum back on one flop, which is the -0.111 ns path.
+                S_VF_DLY: state <= S_VF_ACC;
+
                 // The parent's clk_sys copy is valid THIS cycle: it holds what
-                // sd_rdata carried during the ack cycle just gone.
+                // sd_rdata carried during the ack cycle two gone.
                 S_VF_ACC: begin
                     word32 <= {word32[15:0], sd_rdata_q};
                     if (sum_b[0])

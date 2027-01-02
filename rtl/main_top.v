@@ -851,6 +851,10 @@ module main_top (
     ) u_fastmem (
         .clk          (clk_sys),
         .reset        (sys_reset),
+        // The Amiga reset line, for OVL only. sys_reset follows !pll_locked
+        // and so never fires on a warm reset; the overlay has to come back on
+        // every reset or the next SP/PC fetch misses the shadow.
+        .rst_amiga    (~sy_reset[1]),
         .ramsz_n      ({RAMSZ3, RAMSZ2, RAMSZ1, RAMSZ0}),
 
         .cfgin_n      (CFGIN_3V3),
@@ -955,15 +959,68 @@ module main_top (
     // equivalent flop was dragged toward run_sum and word32 -- rdata at X3_Y0,
     // the flop at X7_Y3, 1.008 ns of route, -0.147 ns.
     //
-    // Here it has one input and one output, so nothing competes for its
-    // placement and the fitter is free to sit it beside the DQ pads. Everything
-    // downstream is clk_sys to clk_sys with a full period.
+    // TWO STAGES, and the second one is the whole point.
     //
-    // Unconditional on purpose: an enable would put a mux in front of the flop,
-    // which is what sdram_ctrl.v:268 warns about for rdata itself. The loader
-    // reads it in S_VF_ACC, the cycle after ack, which is when it is valid.
-    reg [15:0] sd_rdata_q = 16'h0000;
-    always @(posedge clk_sys) sd_rdata_q <= sd_rdata;
+    // This started as a single flop here, with a comment claiming that "one
+    // input and one output" left nothing to compete for its placement. That was
+    // WRONG, and the OVL build proved it: rdata[1] at X6_Y0, the flop at
+    // X10_Y4, 1.008 ns of route, -0.111 ns -- the worst path in the design. One
+    // input and one output is not the same as one CONSTRAINT. The output feeds
+    // rom_loader's word32/run_sum adder, which is nowhere near the DQ pads, so
+    // the fitter still had to split the difference between sitting at the pads
+    // (needed for the 1.94 ns hop) and sitting by the adder (needed for nothing
+    // in particular, but it pulls all the same). It compromised, and the only
+    // hop that could not afford a compromise is the one that lost.
+    //
+    // Splitting the register gives each flop ONE job:
+    //
+    //   sd_rdata_cap  fed by rdata, loaded ONLY by sd_rdata_q. Its one timed
+    //                 path is the 1.94 ns crossing, so the fitter is free to
+    //                 put it hard against the DQ pads -- the long haul out of
+    //                 it is clk_sys to clk_sys with a full 5.820 ns period and
+    //                 does not care where it sits.
+    //   sd_rdata_q    fed by sd_rdata_cap, read by the loader. Free to sit
+    //                 beside run_sum, because its input hop has a period.
+    //
+    // STAGE 1 IS GATED BY REGISTERED ack, AND THAT IS WHAT MAKES THE SDC
+    // EXCEPTION HONEST. An earlier version of this comment said both stages
+    // were unconditional on purpose, because "an enable would put a mux in
+    // front of the flop, which is what sdram_ctrl.v:268 warns about for rdata
+    // itself." That was a misreading. sdram_ctrl.v:268 is about RDATA, the PAD
+    // register, where a mux in the data path really would eat the external DQ
+    // budget. sd_rdata_cap is an ordinary internal flop: an enable lands on its
+    // `ena` port, not in the data path, and costs it nothing.
+    //
+    // Gated, this crossing gets exactly the property SF2000.sdc already relies
+    // on for fastmem's fm_dout_r, which has the SAME source and the SAME phase
+    // and does not violate. Quoting that block: the valid word is captured at
+    // 3880 ps of the S_RD_DONE cycle, ack is high through the FOLLOWING cycle,
+    // and a consumer that latches on registered ack latches at the END of that
+    // following cycle -- 11640 ps. The window is 11640 - 3880 = 7760 ps, not
+    // 1940. ack here is sdram_ctrl's registered `ack` output; ack_early is left
+    // unconnected, which is the precondition that block states.
+    //
+    // THIS IS NOT THE EXCEPTION I RETRACTED EARLIER. That one was rdata -> a
+    // flop inside rom_loader, and it was a lie because rdata is an
+    // UNCONDITIONAL pad register overwritten on every clk_cap edge, so the
+    // value did not survive the period the exception promised. Nothing about
+    // rdata has changed. What changed is the CONSUMER: an ack-gated flop does
+    // not latch on the next clk_sys edge at all, so the two-period
+    // relationship is a fact about when it latches, not a promise about how
+    // long rdata holds.
+    //
+    // Stage 2 stays unconditional: its input hop has a full period, and
+    // sd_rdata_cap holds between acks, so sd_rdata_q holds too.
+    //
+    // Cost: one extra cycle of latency into the loader, absorbed by S_VF_DLY --
+    // 256K words x 1 clk_sys is 1.5 ms, once, while the Amiga is still held in
+    // reset. Nothing in the design can observe it.
+    reg [15:0] sd_rdata_cap = 16'h0000;
+    reg [15:0] sd_rdata_q   = 16'h0000;
+    always @(posedge clk_sys) begin
+        if (sd_ack) sd_rdata_cap <= sd_rdata;  // 7760 ps, gated, at the pads
+        sd_rdata_q <= sd_rdata_cap;            // full period, anywhere it likes
+    end
 
     rom_loader u_loader (
         .clk(clk_sys), .reset(sys_reset),
@@ -1015,7 +1072,21 @@ module main_top (
     reg [23:0] pre_addr_q  = 24'd0;
     reg [15:0] pre_wdata_q = 16'd0;
     reg [1:0]  pre_be_q    = 2'b11;
-    reg        preboot_q   = 1'b1;
+    // preboot_q is DUPLICATED, and the duplicates are preserved.
+    //
+    // One copy drove all 44 loads -- the 24 address-mux LUTs plus we, wr_valid,
+    // wdata and byte_en -- and the OVL build put it at X12_Y6 with 0.491 ns of
+    // route just to reach b_addr[9], ahead of six logic levels into
+    // sdram_ctrl's hit (-0.077 ns). A high-fanout flop cannot be near all of
+    // its loads, and the address mux is the one load that feeds a six-level
+    // cone, so it is the one that needs the flop next to it.
+    //
+    // Splitting by destination lets the fitter place each copy beside its own
+    // cone. They are written from the same expression on the same edge, so they
+    // are the same signal by construction; `preserve` is what stops synthesis
+    // helpfully merging them back into the single flop this is fixing.
+    reg        preboot_q   = 1'b1  /* synthesis preserve */;  // addr mux only
+    reg        preboot_d_q = 1'b1  /* synthesis preserve */;  // we/wv/wdata/be
 
     always @(posedge clk_sys) begin
         pre_req_q   <= ld_busy ? ld_req      : bist_req;
@@ -1025,14 +1096,15 @@ module main_top (
         pre_wdata_q <= ld_busy ? ld_wdata    : bist_wdata;
         pre_be_q    <= ld_busy ? ld_byte_en  : bist_byte_en;
         preboot_q   <= ~bist_done | ld_busy;
+        preboot_d_q <= ~bist_done | ld_busy;
     end
 
     assign b_req      = pre_req_q | fm_req;
-    assign b_we       = preboot_q ? pre_we_q    : fm_we;
-    assign b_wr_valid = preboot_q ? pre_wv_q    : fm_wr_valid;
+    assign b_we       = preboot_d_q ? pre_we_q    : fm_we;
+    assign b_wr_valid = preboot_d_q ? pre_wv_q    : fm_wr_valid;
     assign b_addr     = preboot_q ? pre_addr_q  : fm_addr;
-    assign b_wdata    = preboot_q ? pre_wdata_q : fm_wdata;
-    assign b_byte_en  = preboot_q ? pre_be_q    : fm_byte_en;
+    assign b_wdata    = preboot_d_q ? pre_wdata_q : fm_wdata;
+    assign b_byte_en  = preboot_d_q ? pre_be_q    : fm_byte_en;
 
     sdram_ctrl #(
         .CLK_HZ   (170_250_960),  // PAL. NTSC is 171_818_182; only T_INIT_US

@@ -55,7 +55,10 @@ module tb_fastmem_strap;
         .byte_en(byte_en), .wr_valid(wr_valid),
         .ack(1'b0), .rdata(16'd0),
         .sdram_ready(1'b1),
-        .maprom_load(1'b0), .maprom_active(1'b0)
+        .maprom_load(1'b0), .maprom_active(1'b0),
+        // OVL is inert here: with maprom_active low the window never answers.
+        // tb_fastmem_maprom is where the overlay is actually exercised.
+        .rst_amiga(1'b0)
     );
 
     integer errors = 0, checks = 0;

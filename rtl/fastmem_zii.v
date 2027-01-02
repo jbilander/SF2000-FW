@@ -63,6 +63,9 @@ module fastmem_zii #(
 )(
     input  wire        clk,
     input  wire        reset,        // active high
+    // The Amiga's /RESET line, synchronised, ACTIVE HIGH. Used ONLY to set
+    // ovl below -- see the OVL block for why `reset` alone is not enough.
+    input  wire        rst_amiga,
 
     // ---- size strap -------------------------------------------------------
     input  wire [3:0]  ramsz_n,      // S1 via RN1: 1 = switch OFF/open
@@ -379,7 +382,61 @@ wire       owns      = in_window && addr_match[slot];
 // ---------------------------------------------------------------------------
 wire mr_boot = (a[23:19] == 5'b11111);
 wire mr_ext  = (a[23:19] == 5'b11100);
-wire mr_win  = mr_boot || mr_ext;
+
+// ---------------------------------------------------------------------------
+// OVL -- THE RESET OVERLAY
+//
+// Without this the shadow cannot actually be booted from. At reset the 68000
+// fetches SP from $000000 and PC from $000004, and on a stock machine Gary
+// maps ROM over $000000 until the first CIA write clears the overlay. With
+// only mr_boot and mr_ext in the window, those first two longwords come from
+// the SOCKETED ROM via the motherboard's own overlay while everything from
+// $F80000 onward comes from the shadow. With a matching image that happens to
+// work; put a DIFFERENT Kickstart in U9 and the reset vector and the image
+// disagree. rev 2B's flash.v handles this explicitly and so must this.
+//
+// Cleared by the first CPU WRITE to $BFxxxx, which is what Kickstart does --
+// the CIA-A write that drops OVL on a real machine. Matching flash.v:57, the
+// condition is address + /AS + R/W with no data strobe, because that is what
+// Gary watches. A READ of $BFxxxx leaves it alone, which matters: Kickstart
+// reads CIA registers long before it writes one.
+//
+// as_n is the CPU's /AS used combinationally, so this samples an asynchronous
+// input. That is safe HERE and only here: ovl is a one-way latch, so a
+// metastable sample can only delay the clear by a clock, and the condition
+// holds for the whole cycle. Do not copy this pattern for anything that has to
+// be right on the first edge.
+// SET BY rst_amiga, NOT BY reset. This module's `reset` is main_top's
+// sys_reset, which comes from rst_sr and is driven by !pll_locked alone -- it
+// asserts at power-up and on a PLL re-lock and at no other time. Setting ovl
+// from that would work exactly once: cleared by the first $BFxxxx write, it
+// would stay cleared through every warm reset afterwards, and the CPU would
+// re-fetch SP and PC from $000000 with no overlay. Gary re-asserts OVL on
+// EVERY reset, so this follows the Amiga's /RESET line instead. Both are ORed
+// because sys_reset covers the gap before the arbiter starts driving /RESET
+// at power-up.
+reg ovl = 1'b1;
+always @(posedge clk) begin
+    if (reset || rst_amiga)                       ovl <= 1'b1;
+    else if ((a[23:16] == 8'hBF) && !as_n && !rw) ovl <= 1'b0;
+end
+
+// $000000-$0FFFFF, one megabyte, exactly flash.v's A[23:20] == 0 decode.
+//
+// sdram_word NEEDS NO CHANGE for this, which is the whole reason the window is
+// shaped this way. It is {5'b01000, mr_ext, a[18:1]}: during overlay mr_ext is
+// 0, so the cycle is served from BANK 0 -- the same bank as $F80000 -- and
+// a[19] is dropped, so $080000-$0FFFFF mirrors onto the same 512 KB. That is
+// precisely what flash.v gets from FLASH_A19 = A[19] || OVL, where forcing A19
+// high puts the whole 1 MB overlay onto the upper 512 KB Kickstart bank.
+//
+// WRITES STILL FALL THROUGH to the motherboard, because fm_sel_addr follows
+// mr_space, which with maprom_load tied to 0 is read-only. That is correct: a
+// write to overlaid ROM goes nowhere on a real machine either, and in practice
+// the CPU writes nothing at $00xxxx before clearing OVL -- Kickstart's first
+// job is to set up and drop the overlay.
+wire mr_ovl  = ovl && (a[23:20] == 4'h0);
+wire mr_win  = mr_boot || mr_ext || mr_ovl;
 
 // ---------------------------------------------------------------------------
 // REGISTERED WINDOW DECODE

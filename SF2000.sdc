@@ -286,12 +286,36 @@ if {[get_collection_size $arb_regs] > 0} {
 # faster schedule is ever adopted to win back the wait state (see the note in
 # fastmem_zii.v), the latch moves a full clk_sys earlier, the window really is
 # 1940 ps, and THIS EXCEPTION MUST BE DELETED.
+#
+# THE SAME ARGUMENT, AND THE SAME PRECONDITION, NOW COVER main_top's
+# sd_rdata_cap -- the loader's side of the identical crossing. It was
+# unconditional at first and violated at -0.111, then -0.055, while fm_dout_r
+# sat in the clear off the SAME rdata bits at the SAME phase. The difference
+# was never placement: fm_dout_r latches on registered ack and had this
+# exception, sd_rdata_cap latched every clk_sys and could not have it.
+# main_top now gates sd_rdata_cap with sd_ack, which is sdram_ctrl's registered
+# `ack` (ack_early is left unconnected there -- see main_top.v:1104), so the
+# 11640 - 3880 = 7760 ps derivation above applies to it word for word.
+#
+# Do NOT extend this to a flop that loads unconditionally. An ungated flop
+# latches on the very next clk_sys edge, the window really is 1940 ps, and the
+# exception becomes the kind of lie that hides read corruption instead of
+# describing it. The gate is the load-bearing part, not the -setup 2.
 # ---------------------------------------------------------------------------
 set fm_rdata [get_registers {sdram_ctrl:u_sdram|rdata[*]}]
 set fm_dout  [get_registers {fastmem_zii:u_fastmem|fm_dout_r[*]}]
 if {[get_collection_size $fm_rdata] > 0 && [get_collection_size $fm_dout] > 0} {
     set_multicycle_path -setup 2 -from $fm_rdata -to $fm_dout
     set_multicycle_path -hold  1 -from $fm_rdata -to $fm_dout
+}
+
+set sd_cap [get_registers {sd_rdata_cap[*]}]
+if {[get_collection_size $fm_rdata] > 0 && [get_collection_size $sd_cap] > 0} {
+    set_multicycle_path -setup 2 -from $fm_rdata -to $sd_cap
+    set_multicycle_path -hold  1 -from $fm_rdata -to $sd_cap
+} else {
+    post_message -type critical_warning \
+        "SDC: rdata/sd_rdata_cap did not both match -- the clk_cap crossing is unconstrained"
 }
 
 # ---------------------------------------------------------------------------
